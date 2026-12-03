@@ -45,6 +45,12 @@ final class TodoStore: ObservableObject {
     @Published var availableDates: [String] = []
     @Published var streakDays: Int = 0
     @Published var newlyAddedIDs: Set<UUID> = []
+    @Published var recentlyColoredID: UUID?
+    @Published var recentlyDroppedID: UUID?
+
+    // Hover auto-expand / auto-collapse state (AppKit screen-space driven in FloatingPanelController)
+    @Published var isHoverPinned: Bool = false
+    @Published var isUserInteracting: Bool = false
 
     // End-of-day gentle physical pull-to-tear state (Option A: tear today -> frameless share poster + serene NEXT ROLL stub)
     @Published var isTodayTornOff: Bool = false
@@ -90,6 +96,8 @@ final class TodoStore: ObservableObject {
     var onWindowLayoutChange: ((Bool) -> Void)?
     var onAlwaysOnTopChange: ((Bool) -> Void)?
     var onGlobalHotkeyChange: ((Bool, GlobalHotkeyConfig) -> Void)?
+    var onHoverPreferenceChange: ((Bool) -> Void)?
+    var onManualCollapse: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onResetPosition: (() -> Void)?
     var onShowShareCard: ((DailyReceipt, Int, Bool) -> Void)?
@@ -106,8 +114,11 @@ final class TodoStore: ObservableObject {
     private var printTask: Task<Void, Never>?
     private var tearTask: Task<Void, Never>?
     private var nudgeTask: Task<Void, Never>?
+    private var colorAnimTask: Task<Void, Never>?
+    private var dropAnimTask: Task<Void, Never>?
     private var lastTearHapticStage: Int = 0
     private var lastTearSoundStep: Int = 0
+    private var isCollapsingPaper: Bool = false
 
     private let handledCarryOverKeyPrefix = "ReceiptTodo.HandledCarryOver."
     private let tornOffDateKey = "ReceiptTodo.TornOffDate"
@@ -173,7 +184,7 @@ final class TodoStore: ObservableObject {
         return receipt.items.first { $0.id == id && !$0.isDone && !$0.reminderDismissed }
     }
 
-    /// Timed tasks sorted chronologically (ascending by scheduledMinutes)
+    /// Timed tasks sorted chronologically (used for reminders & collapsed stub preview)
     var timedItems: [TodoItem] {
         receipt.items
             .filter { $0.scheduledMinutes != nil }
@@ -183,6 +194,58 @@ final class TodoStore: ObservableObject {
     /// Untimed tasks preserving natural order
     var untimedItems: [TodoItem] {
         receipt.items.filter { $0.scheduledMinutes == nil }
+    }
+
+    /// Whether the user has created at least one custom group
+    var hasActiveCustomGroups: Bool {
+        !settings.customGroups.isEmpty
+    }
+
+    /// Valid custom group IDs for quick lookup
+    private var validGroupIDs: Set<UUID> {
+        Set(settings.customGroups.map(\.id))
+    }
+
+    /// Items belonging to a specific custom group (preserving custom drag order)
+    func items(inGroup groupID: UUID) -> [TodoItem] {
+        receipt.items.filter { $0.groupID == groupID }
+    }
+
+    /// Items that are not assigned to any existing custom group
+    var visibleUngroupedItems: [TodoItem] {
+        let valid = validGroupIDs
+        return receipt.items.filter { item in
+            guard let gid = item.groupID else { return true }
+            return !valid.contains(gid)
+        }
+    }
+
+    /// Whether auto-collapse on pointer exit should be temporarily suppressed
+    var shouldPreventAutoCollapse: Bool {
+        speechService.isRecording
+            || isParsingVoice
+            || isPrinting
+            || isTearingOff
+            || isUserInteracting
+            || focusedItemID != nil
+            || activeReminderItem != nil
+    }
+
+    func pinHoverExpanded() {
+        guard settings.hoverAutoExpand, settings.hoverPinOnClick, isExpanded else { return }
+        if !isHoverPinned {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isHoverPinned = true
+            }
+        }
+    }
+
+    func unpinHoverExpanded() {
+        if isHoverPinned {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isHoverPinned = false
+            }
+        }
     }
 
     /// Next upcoming (or currently due) unchecked timed task for collapsed stub preview
@@ -268,7 +331,11 @@ final class TodoStore: ObservableObject {
     // MARK: - Focus Lock Mode (Single-Task Black Countdown Strip)
 
     func startFocusing(on item: TodoItem, minutes: Int = 25) {
-        guard !item.isDone else { return }
+        if let idx = receipt.items.firstIndex(where: { $0.id == item.id }), receipt.items[idx].isDone {
+            receipt.items[idx].isDone = false
+            receipt.items[idx].doneAt = nil
+            persistReceipt()
+        }
         if speechService.isRecording {
             speechService.cancelRecording()
         }
@@ -494,6 +561,7 @@ final class TodoStore: ObservableObject {
         if dateString == activeWorkingDateString {
             refreshCarryOverCandidates(for: activeWorkingDate)
         }
+        sound.playPaperSlide(enabled: settings.soundEnabled, isCollapse: false)
         evaluateReminders(allowAlert: false)
         onWindowLayoutChange?(true)
     }
@@ -585,13 +653,17 @@ final class TodoStore: ObservableObject {
 
         for old in chosen {
             guard !existingTitles.contains(old.title.lowercased()) else { continue }
-            // Carry over with incremented +1D badge, clearing expired alarm times from previous day!
+            // Carry over ONLY unfinished items with incremented +1D badge, clearing expired alarm times from previous day!
+            let preservedGroupID = old.groupID.flatMap { validGroupIDs.contains($0) ? $0 : nil }
             let rolled = TodoItem(
                 title: old.title,
                 timeHint: nil,
                 scheduledMinutes: nil,
                 carryOverDays: old.carryOverDays + 1,
-                source: .rollover
+                isDone: false,
+                source: .rollover,
+                colorTag: old.colorTag,
+                groupID: preservedGroupID
             )
             receipt.items.append(rolled)
             newlyAddedIDs.insert(rolled.id)
@@ -685,19 +757,30 @@ final class TodoStore: ObservableObject {
         }
     }
 
-    func expandFromSlot() {
-        guard !isExpanded else { return }
+    func expandFromSlot(silent: Bool = false) {
+        if isExpanded && !isCollapsingPaper { return }
         resetTearPhysicsImmediate()
         printTask?.cancel()
-        paperReveal = 0.0
-        isExpanded = true
-        onWindowLayoutChange?(false)
+        let wasMidCollapse = isExpanded && isCollapsingPaper
+        isCollapsingPaper = false
+
+        if !wasMidCollapse {
+            paperReveal = 0.0
+            isExpanded = true
+            onWindowLayoutChange?(false)
+        }
 
         printTask = Task { [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            self.sound.playShortLineFeed(enabled: self.settings.soundEnabled)
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            if !wasMidCollapse {
+                try? await Task.sleep(nanoseconds: 24_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            if !silent {
+                self.sound.playPaperSlide(enabled: self.settings.soundEnabled, isCollapse: false)
+            }
+            // Velvety unhurried thermal receipt roll-out (~0.56s)
+            withAnimation(.timingCurve(0.18, 0.92, 0.28, 1.0, duration: 0.56)) {
                 self.paperReveal = 1.0
             }
         }
@@ -893,6 +976,7 @@ final class TodoStore: ObservableObject {
 
         receipt = storage.loadReceipt(dateString: nextKey)
         availableDates = storage.listReceiptDates(includingToday: todayKey, extraDates: [nextKey])
+        UserDefaults.standard.removeObject(forKey: handledCarryOverKeyPrefix + nextKey)
         refreshCarryOverCandidates(for: nextDate)
         evaluateReminders(allowAlert: false)
         onWindowLayoutChange?(true)
@@ -967,29 +1051,43 @@ final class TodoStore: ObservableObject {
         onShowShareCard?(receipt, streakDays, isViewingTornOffTodayArchive)
     }
 
-    func collapseToSlot() {
+    func collapseToSlot(silent: Bool = false) {
         guard isExpanded else { return }
+        // If user clicks again while already retracting, smoothly reverse back open!
+        if isCollapsingPaper {
+            expandFromSlot(silent: silent)
+            return
+        }
+        isHoverPinned = false
+        if !silent {
+            onManualCollapse?()
+        }
         if speechService.isRecording {
             speechService.cancelRecording()
         }
         printTask?.cancel()
         sound.stopPrintSound()
         isPrinting = false
+        isCollapsingPaper = true
 
         printTask = Task { [weak self] in
             guard let self else { return }
-            self.sound.playShortLineFeed(enabled: self.settings.soundEnabled)
-            withAnimation(.easeIn(duration: 0.22)) {
+            if !silent {
+                self.sound.playPaperSlide(enabled: self.settings.soundEnabled, isCollapse: true)
+            }
+            // Smooth, composed paper retraction back up into the metallic slot (~0.48s)
+            withAnimation(.timingCurve(0.40, 0.0, 0.22, 1.0, duration: 0.48)) {
                 self.paperReveal = 0.0
             }
-            try? await Task.sleep(nanoseconds: 230_000_000)
+            try? await Task.sleep(nanoseconds: 495_000_000)
             guard !Task.isCancelled else { return }
+            self.isCollapsingPaper = false
             self.isExpanded = false
             self.onWindowLayoutChange?(true)
         }
     }
 
-    func playThermalPrintFeed(steps: Int = 9, startReveal: CGFloat = 0.04, fullAudio: Bool = true) {
+    func playThermalPrintFeed(steps: Int = 9, startReveal: CGFloat = 0.04, fullAudio: Bool = true, silentAudio: Bool = false) {
         printTask?.cancel()
         if !isExpanded {
             isExpanded = true
@@ -1002,10 +1100,12 @@ final class TodoStore: ObservableObject {
             guard let self else { return }
             try? await Task.sleep(nanoseconds: 25_000_000)
 
-            if fullAudio {
-                self.sound.playFullReceiptPrint(enabled: self.settings.soundEnabled)
-            } else {
-                self.sound.playShortLineFeed(enabled: self.settings.soundEnabled)
+            if !silentAudio {
+                if fullAudio {
+                    self.sound.playFullReceiptPrint(enabled: self.settings.soundEnabled)
+                } else {
+                    self.sound.playPaperSlide(enabled: self.settings.soundEnabled, isCollapse: false)
+                }
             }
 
             let totalSteps = max(2, steps)
@@ -1041,7 +1141,12 @@ final class TodoStore: ObservableObject {
 
     // MARK: - Task Mutations
 
-    func addManualItem(title: String, timeHint: String? = nil) {
+    func addManualItem(
+        title: String,
+        timeHint: String? = nil,
+        preferredGroupID: UUID? = nil,
+        useAutoGrouping: Bool = true
+    ) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -1053,19 +1158,70 @@ final class TodoStore: ObservableObject {
         let parsed = TimeParser.parseManualOrFallback(trimmed)
         let finalTitle = parsed.cleanedTitle.isEmpty ? trimmed : parsed.cleanedTitle
         let finalHint = timeHint ?? parsed.timeHint
+
+        // Determine initial group: explicit selection > local keyword Plan B > nil (「其他」)
+        let hasGroups = hasActiveCustomGroups
+        let initialGroupID: UUID?
+        if let preferredGroupID, validGroupIDs.contains(preferredGroupID) {
+            initialGroupID = preferredGroupID
+        } else if hasGroups && useAutoGrouping {
+            initialGroupID = planner.suggestGroupLocally(title: finalTitle, groups: settings.customGroups)
+        } else {
+            initialGroupID = nil
+        }
+
         let item = TodoItem(
             title: finalTitle,
             timeHint: finalHint,
             scheduledMinutes: parsed.scheduledMinutes,
-            source: .manual
+            source: .manual,
+            groupID: initialGroupID
         )
+        let targetDateKey = receipt.dateString
         receipt.items.append(item)
+        if let gid = initialGroupID, let gIdx = settings.customGroups.firstIndex(where: { $0.id == gid }) {
+            settings.customGroups[gIdx].isCollapsed = false
+        } else if initialGroupID == nil && hasGroups {
+            settings.isUngroupedCollapsed = false
+        }
         newlyAddedIDs.insert(item.id)
         persistReceipt()
         evaluateReminders(allowAlert: true)
 
-        playThermalPrintFeed(steps: 2, startReveal: 0.88, fullAudio: false)
+        sound.playAddItem(enabled: settings.soundEnabled)
+        playThermalPrintFeed(steps: 2, startReveal: 0.90, fullAudio: false, silentAudio: true)
         scheduleClearHighlight(ids: [item.id])
+
+        // Async AI Auto-Grouping: when API Key is configured & user left group on "Auto", refine group silently!
+        if hasGroups && preferredGroupID == nil && useAutoGrouping && settings.hasAPIKey {
+            let itemID = item.id
+            let groupsSnapshot = settings.customGroups
+            let settingsSnapshot = settings
+            Task { [weak self] in
+                guard let self else { return }
+                let predictedGroupID = await self.planner.classifyTodoGroup(
+                    title: finalTitle,
+                    groups: groupsSnapshot,
+                    settings: settingsSnapshot
+                )
+                await MainActor.run {
+                    guard self.receipt.dateString == targetDateKey,
+                          let idx = self.receipt.items.firstIndex(where: { $0.id == itemID }),
+                          self.receipt.items[idx].groupID == initialGroupID,
+                          predictedGroupID != initialGroupID else { return }
+                    if let gid = predictedGroupID, !self.validGroupIDs.contains(gid) { return }
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                        self.receipt.items[idx].groupID = predictedGroupID
+                        if let gid = predictedGroupID,
+                           let gIdx = self.settings.customGroups.firstIndex(where: { $0.id == gid }) {
+                            self.settings.customGroups[gIdx].isCollapsed = false
+                        }
+                    }
+                    self.persistReceipt()
+                    self.onWindowLayoutChange?(true)
+                }
+            }
+        }
     }
 
     func toggleItem(_ id: UUID) {
@@ -1129,12 +1285,275 @@ final class TodoStore: ObservableObject {
         onWindowLayoutChange?(true)
     }
 
+    // MARK: - Whole-Row Color Tagging
+
+    func setItemColor(_ id: UUID, color: TodoColorTag) {
+        guard let idx = receipt.items.firstIndex(where: { $0.id == id }) else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            receipt.items[idx].colorTag = color
+        }
+        if color != .none {
+            sound.playSoftTap(enabled: settings.soundEnabled)
+            recentlyColoredID = id
+            colorAnimTask?.cancel()
+            colorAnimTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if self?.recentlyColoredID == id {
+                        self?.recentlyColoredID = nil
+                    }
+                }
+            }
+        }
+        persistReceipt()
+    }
+
+    // MARK: - Free Drag Reordering & Sort By Time
+
+    /// Moves `sourceID` to sit before or after `targetID` (or to the end of `targetGroupID` when `targetID == nil`),
+    /// seamlessly supporting both in-group and cross-group dragging!
+    func moveItem(sourceID: UUID, relativeTo targetID: UUID?, insertAfter: Bool, targetGroupID: UUID?) {
+        guard let fromIdx = receipt.items.firstIndex(where: { $0.id == sourceID }) else { return }
+        if let targetID, targetID == sourceID {
+            // Even if dropped onto self, update group if group changed
+            if receipt.items[fromIdx].groupID != targetGroupID {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                    receipt.items[fromIdx].groupID = targetGroupID
+                }
+                persistReceipt()
+                onWindowLayoutChange?(true)
+            }
+            return
+        }
+
+        var moved = receipt.items.remove(at: fromIdx)
+        moved.groupID = targetGroupID
+
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.76)) {
+            if let targetID, let targetIdx = receipt.items.firstIndex(where: { $0.id == targetID }) {
+                let insertionIndex = insertAfter ? min(receipt.items.count, targetIdx + 1) : targetIdx
+                receipt.items.insert(moved, at: insertionIndex)
+            } else {
+                // Append after the last item of the target group (or at end of list)
+                let valid = validGroupIDs
+                if let lastInGroup = receipt.items.lastIndex(where: { item in
+                    if let targetGroupID {
+                        return item.groupID == targetGroupID
+                    } else {
+                        guard let gid = item.groupID else { return true }
+                        return !valid.contains(gid)
+                    }
+                }) {
+                    receipt.items.insert(moved, at: lastInGroup + 1)
+                } else {
+                    receipt.items.append(moved)
+                }
+            }
+        }
+
+        recentlyDroppedID = sourceID
+        dropAnimTask?.cancel()
+        dropAnimTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.recentlyDroppedID == sourceID {
+                    self?.recentlyDroppedID = nil
+                }
+            }
+        }
+
+        sound.playSoftTap(enabled: settings.soundEnabled)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
+    /// Re-sorts items chronologically (timed items ascending first, then untimed items preserving relative order)
+    func sortItemsByTime() {
+        let timed = receipt.items
+            .filter { $0.scheduledMinutes != nil }
+            .sorted { ($0.scheduledMinutes ?? 0) < ($1.scheduledMinutes ?? 0) }
+        let untimed = receipt.items.filter { $0.scheduledMinutes == nil }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.80)) {
+            receipt.items = timed + untimed
+        }
+        persistReceipt()
+        showToast("已按时间重新排序", duration: 2.0)
+    }
+
+    // MARK: - Custom Collapsible Groups (Image-2 Style)
+
+    @discardableResult
+    func addCustomGroup(name: String, dotColor: TodoColorTag? = nil) -> TodoGroup? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let palette = TodoColorTag.selectableColors
+        let chosenColor = dotColor ?? palette[settings.customGroups.count % palette.count]
+        let group = TodoGroup(name: trimmed, dotColor: chosenColor, isCollapsed: false)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            settings.customGroups.append(group)
+        }
+        storage.saveSettings(settings)
+        onWindowLayoutChange?(true)
+        return group
+    }
+
+    func updateCustomGroup(_ id: UUID, name: String, dotColor: TodoColorTag) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = settings.customGroups.firstIndex(where: { $0.id == id }) else { return }
+        settings.customGroups[idx].name = trimmed
+        settings.customGroups[idx].dotColor = dotColor
+        storage.saveSettings(settings)
+    }
+
+    func deleteCustomGroup(_ id: UUID) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            settings.customGroups.removeAll { $0.id == id }
+            for idx in receipt.items.indices where receipt.items[idx].groupID == id {
+                receipt.items[idx].groupID = nil
+            }
+        }
+        storage.saveSettings(settings)
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
+    func toggleGroupCollapsed(_ id: UUID) {
+        guard let idx = settings.customGroups.firstIndex(where: { $0.id == id }) else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            settings.customGroups[idx].isCollapsed.toggle()
+        }
+        storage.saveSettings(settings)
+        onWindowLayoutChange?(true)
+    }
+
+    func toggleUngroupedCollapsed() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            settings.isUngroupedCollapsed.toggle()
+        }
+        storage.saveSettings(settings)
+        onWindowLayoutChange?(true)
+    }
+
+    /// Reorders an entire custom group (and all its todos visually) to a new priority index.
+    func moveCustomGroup(sourceID: UUID, toIndex rawIndex: Int) {
+        guard let fromIdx = settings.customGroups.firstIndex(where: { $0.id == sourceID }) else { return }
+        let clampedTarget = max(0, min(settings.customGroups.count - 1, rawIndex))
+        guard fromIdx != clampedTarget else { return }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+            let group = settings.customGroups.remove(at: fromIdx)
+            settings.customGroups.insert(group, at: clampedTarget)
+        }
+        sound.playSoftTap(enabled: settings.soundEnabled)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        storage.saveSettings(settings)
+    }
+
+    func moveCustomGroupByOffset(_ id: UUID, delta: Int) {
+        guard let idx = settings.customGroups.firstIndex(where: { $0.id == id }) else { return }
+        moveCustomGroup(sourceID: id, toIndex: idx + delta)
+    }
+
+    func moveCustomGroupToTop(_ id: UUID) {
+        moveCustomGroup(sourceID: id, toIndex: 0)
+    }
+
+    /// Toggles which quick actions appear directly outside the row's ··· hover menu (in-place, zero Settings jump).
+    func togglePinnedRowAction(_ action: RowHoverAction) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            if let idx = settings.pinnedRowActions.firstIndex(of: action) {
+                settings.pinnedRowActions.remove(at: idx)
+            } else {
+                settings.pinnedRowActions.append(action)
+                // Keep consistent canonical display order
+                settings.pinnedRowActions.sort { a, b in
+                    (RowHoverAction.allCases.firstIndex(of: a) ?? 0) < (RowHoverAction.allCases.firstIndex(of: b) ?? 0)
+                }
+            }
+        }
+        storage.saveSettings(settings)
+        sound.playSoftTap(enabled: settings.soundEnabled)
+    }
+
+    func assignItem(_ itemID: UUID, toGroup groupID: UUID?) {
+        guard let idx = receipt.items.firstIndex(where: { $0.id == itemID }) else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+            receipt.items[idx].groupID = groupID
+            if let groupID, let gIdx = settings.customGroups.firstIndex(where: { $0.id == groupID }) {
+                settings.customGroups[gIdx].isCollapsed = false
+            } else if groupID == nil {
+                settings.isUngroupedCollapsed = false
+            }
+        }
+        storage.saveSettings(settings)
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
+    // MARK: - Subtasks (Parent Todo + Nested Sub-Todos)
+
+    func addSubtask(to itemID: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = receipt.items.firstIndex(where: { $0.id == itemID }) else { return }
+        let sub = TodoSubtask(title: trimmed)
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+            receipt.items[idx].subtasks.append(sub)
+            receipt.items[idx].isSubtasksCollapsed = false
+        }
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
+    func toggleSubtask(itemID: UUID, subtaskID: UUID) {
+        guard let idx = receipt.items.firstIndex(where: { $0.id == itemID }),
+              let subIdx = receipt.items[idx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            receipt.items[idx].subtasks[subIdx].isDone.toggle()
+        }
+        if receipt.items[idx].subtasks[subIdx].isDone {
+            sound.playPenStrike(enabled: settings.soundEnabled)
+        }
+        persistReceipt()
+    }
+
+    func updateSubtask(itemID: UUID, subtaskID: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = receipt.items.firstIndex(where: { $0.id == itemID }),
+              let subIdx = receipt.items[idx].subtasks.firstIndex(where: { $0.id == subtaskID }) else { return }
+        receipt.items[idx].subtasks[subIdx].title = trimmed
+        persistReceipt()
+    }
+
+    func deleteSubtask(itemID: UUID, subtaskID: UUID) {
+        guard let idx = receipt.items.firstIndex(where: { $0.id == itemID }) else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            receipt.items[idx].subtasks.removeAll { $0.id == subtaskID }
+        }
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
+    func toggleSubtasksCollapsed(for itemID: UUID) {
+        guard let idx = receipt.items.firstIndex(where: { $0.id == itemID }) else { return }
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+            receipt.items[idx].isSubtasksCollapsed.toggle()
+        }
+        persistReceipt()
+        onWindowLayoutChange?(true)
+    }
+
     func clearCompleted() {
         let count = receipt.doneCount
         guard count > 0 else { return }
         withAnimation(.easeOut(duration: 0.22)) {
             receipt.items.removeAll { $0.isDone }
         }
+        sound.playReminderChime(enabled: settings.soundEnabled, soft: true)
         persistReceipt()
         evaluateReminders(allowAlert: false)
         onWindowLayoutChange?(true)
@@ -1208,7 +1627,11 @@ final class TodoStore: ObservableObject {
             let newPending = organized.map { dto -> TodoItem in
                 let schedMins = TimeParser.parseHHMM(dto.scheduledTime) ?? TimeParser.parseHHMM(dto.timeHint)
                 let hint = schedMins.map(TodoItem.formatMinutes) ?? dto.timeHint
-                return TodoItem(title: dto.title, timeHint: hint, scheduledMinutes: schedMins, source: .voice)
+                let matchedGroup = hasActiveCustomGroups
+                    ? (planner.matchGroupID(forName: dto.groupName, in: settings.customGroups)
+                       ?? planner.suggestGroupLocally(title: dto.title, groups: settings.customGroups))
+                    : nil
+                return TodoItem(title: dto.title, timeHint: hint, scheduledMinutes: schedMins, source: .voice, groupID: matchedGroup)
             }
             receipt.items = completed + newPending
             newlyAddedIDs = Set(newPending.map(\.id))
@@ -1337,7 +1760,11 @@ final class TodoStore: ObservableObject {
         for dto in result.items {
             let schedMins = TimeParser.parseHHMM(dto.scheduledTime) ?? TimeParser.parseHHMM(dto.timeHint)
             let hint = schedMins.map(TodoItem.formatMinutes) ?? dto.timeHint
-            let item = TodoItem(title: dto.title, timeHint: hint, scheduledMinutes: schedMins, source: .voice)
+            let matchedGroup = hasActiveCustomGroups
+                ? (planner.matchGroupID(forName: dto.groupName, in: settings.customGroups)
+                   ?? planner.suggestGroupLocally(title: dto.title, groups: settings.customGroups))
+                : nil
+            let item = TodoItem(title: dto.title, timeHint: hint, scheduledMinutes: schedMins, source: .voice, groupID: matchedGroup)
             receipt.items.append(item)
             newlyAddedIDs.insert(item.id)
             addedIDs.append(item.id)
@@ -1354,7 +1781,8 @@ final class TodoStore: ObservableObject {
 
         if newItemCount > 0 {
             let stepCount = min(11, max(7, receipt.items.count + 4))
-            playThermalPrintFeed(steps: stepCount, startReveal: 0.03)
+            sound.playStampThump(enabled: settings.soundEnabled)
+            playThermalPrintFeed(steps: stepCount, startReveal: 0.03, fullAudio: false, silentAudio: true)
         } else if completedCount > 0 {
             if receipt.isAllDone {
                 sound.playStampThump(enabled: settings.soundEnabled)
@@ -1423,14 +1851,36 @@ final class TodoStore: ObservableObject {
         let topChanged = settings.alwaysOnTop != newSettings.alwaysOnTop
         let hotkeyChanged = settings.globalHotkeyEnabled != newSettings.globalHotkeyEnabled
             || settings.globalHotkey != newSettings.globalHotkey
-        let layoutChanged = settings.pushUrgeEnabled != newSettings.pushUrgeEnabled
+        let hoverChanged = settings.hoverAutoExpand != newSettings.hoverAutoExpand
+            || settings.hoverPinOnClick != newSettings.hoverPinOnClick
+        let groupsChanged = settings.customGroups != newSettings.customGroups
+        let layoutChanged = settings.pushUrgeEnabled != newSettings.pushUrgeEnabled || groupsChanged
         settings = newSettings
+        if !newSettings.hoverAutoExpand || !newSettings.hoverPinOnClick {
+            isHoverPinned = false
+        }
+        if groupsChanged {
+            let valid = Set(newSettings.customGroups.map(\.id))
+            var touched = false
+            for idx in receipt.items.indices {
+                if let gid = receipt.items[idx].groupID, !valid.contains(gid) {
+                    receipt.items[idx].groupID = nil
+                    touched = true
+                }
+            }
+            if touched {
+                persistReceipt()
+            }
+        }
         storage.saveSettings(newSettings)
         if topChanged {
             onAlwaysOnTopChange?(newSettings.alwaysOnTop)
         }
         if hotkeyChanged {
             onGlobalHotkeyChange?(newSettings.globalHotkeyEnabled, newSettings.globalHotkey)
+        }
+        if hoverChanged {
+            onHoverPreferenceChange?(newSettings.hoverAutoExpand)
         }
         if layoutChanged {
             onWindowLayoutChange?(true)
@@ -1460,6 +1910,23 @@ final class TodoStore: ObservableObject {
 
     func resetWindowPosition() {
         onResetPosition?()
+    }
+
+    /// Secret creator-only mode: assign (or clear back to daily blind-box) the completion stamp for the currently viewed receipt day.
+    func setCustomStampForCurrentReceipt(_ stampID: String?) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+            receipt.customStampID = stampID
+        }
+        persistReceipt()
+        sound.playSoftTap(enabled: settings.soundEnabled)
+    }
+
+    /// Secret creator-only mode toggle (5-tap on top-left character badge in Settings; strictly local, off by default for external users).
+    func setMakerStudioUnlocked(_ unlocked: Bool) {
+        guard settings.makerStudioUnlocked != unlocked else { return }
+        settings.makerStudioUnlocked = unlocked
+        storage.saveSettings(settings)
+        sound.playSoftTap(enabled: settings.soundEnabled)
     }
 
     // MARK: - Helpers

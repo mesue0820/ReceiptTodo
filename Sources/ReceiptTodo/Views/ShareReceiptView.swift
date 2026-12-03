@@ -133,7 +133,7 @@ struct ShareableReceiptArtwork: View {
                 }
                 .padding(.bottom, 8)
 
-                // Pure tasks list
+                // Pure tasks list (respects user's custom priority drag order + soft color blocks + subtasks)
                 if visibleItems.isEmpty {
                     Text(completedOnly ? "* 暂无已完成事项 *" : "* NO ITEMS *")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -141,27 +141,12 @@ struct ShareableReceiptArtwork: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 22)
                 } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(timedItems.enumerated()), id: \.element.id) { idx, item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(visibleItems.enumerated()), id: \.element.id) { idx, item in
                             shareTaskRow(item)
-                            if idx < timedItems.count - 1 {
+                            if idx < visibleItems.count - 1 {
                                 DashedDivider()
-                                    .opacity(0.24)
-                                    .padding(.vertical, 1)
-                            }
-                        }
-
-                        if !timedItems.isEmpty && !untimedItems.isEmpty {
-                            DashedDivider()
-                                .opacity(0.60)
-                                .padding(.vertical, 7)
-                        }
-
-                        ForEach(Array(untimedItems.enumerated()), id: \.element.id) { idx, item in
-                            shareTaskRow(item)
-                            if idx < untimedItems.count - 1 {
-                                DashedDivider()
-                                    .opacity(0.24)
+                                    .opacity(0.22)
                                     .padding(.vertical, 1)
                             }
                         }
@@ -182,13 +167,10 @@ struct ShareableReceiptArtwork: View {
                         Spacer()
                         Text("\(receipt.doneCount) / \(receipt.totalCount) DONE · \(completionPercent)%")
                             .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(receipt.isAllDone ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
+                            .foregroundColor(receipt.isAllDone ? ReceiptTheme.ink : ReceiptTheme.inkSecondary)
                     }
 
-                    if receipt.isAllDone {
-                        StampBadgeView()
-                            .padding(.vertical, 3)
-                    } else if receipt.doneCount > 0 {
+                    if !receipt.isAllDone && receipt.doneCount > 0 {
                         CheckInArchivedStampView(percent: completionPercent)
                             .padding(.vertical, 3)
                     }
@@ -231,24 +213,26 @@ struct ShareableReceiptArtwork: View {
             }
             .padding(.horizontal, 24)
             .frame(width: paperWidth)
-            .background(
-                ThermalPaperSurface()
-                    .clipShape(
-                        DoubleSerratedReceiptShape(
-                            topPinch: 0.8,
-                            toothWidth: 13.5,
-                            toothHeight: 6.5,
-                            topToothHeight: 5.2,
-                            topTearProgress: 1.0
-                        )
+            .background(ThermalPaperSurface())
+            .overlay(alignment: .bottomTrailing) {
+                if receipt.isAllDone {
+                    CircularMakerStampView(
+                        diameter: 122,
+                        seed: receipt.dateString,
+                        overrideID: receipt.customStampID
                     )
-                    .shadow(
-                        color: backdrop == .darkDesk ? Color.black.opacity(0.55) : Color.black.opacity(0.22),
-                        radius: 18,
-                        x: 0,
-                        y: 10
-                    )
-                    .shadow(color: Color.black.opacity(0.10), radius: 3, x: 0, y: 2)
+                    .padding(.trailing, 8)
+                    .padding(.bottom, 8)
+                }
+            }
+            .clipShape(
+                DoubleSerratedReceiptShape(
+                    topPinch: 0.8,
+                    toothWidth: 13.5,
+                    toothHeight: 6.5,
+                    topToothHeight: 5.2,
+                    topTearProgress: 1.0
+                )
             )
             .overlay(
                 DoubleSerratedReceiptShape(
@@ -260,6 +244,13 @@ struct ShareableReceiptArtwork: View {
                 )
                 .stroke(Color.black.opacity(0.08), lineWidth: 0.6)
             )
+            .shadow(
+                color: backdrop == .darkDesk ? Color.black.opacity(0.55) : Color.black.opacity(0.22),
+                radius: 18,
+                x: 0,
+                y: 10
+            )
+            .shadow(color: Color.black.opacity(0.10), radius: 3, x: 0, y: 2)
         .padding(.horizontal, 34)
         .padding(.vertical, 34)
         .background(backdropLayer)
@@ -293,34 +284,65 @@ struct ShareableReceiptArtwork: View {
     }
 
     private func shareTaskRow(_ item: TodoItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(item.isDone ? "[×]" : "[ ]")
-                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                .foregroundColor(item.isDone ? ReceiptTheme.stampRed : ReceiptTheme.ink)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.isDone ? "[×]" : "[ ]")
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(item.isDone ? ReceiptTheme.stampRed : ReceiptTheme.ink)
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(item.title)
-                    .font(.system(size: 13.5, weight: item.isDone ? .regular : .medium))
-                    .foregroundColor(item.isDone ? ReceiptTheme.inkSecondary : ReceiptTheme.ink)
-                    .strikethrough(item.isDone, color: ReceiptTheme.stampRed.opacity(0.82))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .layoutPriority(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title)
+                        .font(.system(size: 13.5, weight: item.isDone ? .regular : .medium))
+                        .foregroundColor(item.isDone ? ReceiptTheme.inkSecondary : ReceiptTheme.ink)
+                        .strikethrough(item.isDone, color: ReceiptTheme.stampRed.opacity(0.82))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
 
-                if let timeLabel = item.displayTimeLabel {
-                    DottedLeaderLine()
-                        .layoutPriority(0)
-                    Text(timeLabel)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundColor(ReceiptTheme.inkMuted)
-                        .fixedSize()
-                        .layoutPriority(2)
-                } else {
-                    Spacer(minLength: 4)
+                    if let timeLabel = item.displayTimeLabel {
+                        DottedLeaderLine()
+                            .layoutPriority(0)
+                        Text(timeLabel)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(ReceiptTheme.inkMuted)
+                            .fixedSize()
+                            .layoutPriority(2)
+                    } else {
+                        Spacer(minLength: 4)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, item.colorTag == .none ? 0 : 6)
+            .padding(.vertical, 7.0)
+
+            if !item.subtasks.isEmpty {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    ForEach(item.subtasks) { sub in
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(sub.isDone ? "[×]" : "[ ]")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(sub.isDone ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
+                            Text(sub.title)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(sub.isDone ? ReceiptTheme.inkMuted : ReceiptTheme.inkSecondary)
+                                .strikethrough(sub.isDone, color: ReceiptTheme.stampRed.opacity(0.7))
+                        }
+                    }
+                }
+                .padding(.leading, 9)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.14))
+                        .frame(width: 1.5)
+                }
+                .padding(.leading, 20)
+                .padding(.bottom, 6)
+            }
         }
-        .padding(.vertical, 7.5)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(item.colorTag.fillColor)
+        )
     }
 }
 

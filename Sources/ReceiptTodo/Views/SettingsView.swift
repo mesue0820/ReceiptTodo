@@ -2,11 +2,32 @@ import AppKit
 import Carbon
 import SwiftUI
 
+private enum SettingsTab: String, CaseIterable, Identifiable {
+    case voice = "语音"
+    case ai = "AI 整理"
+    case prefs = "偏好"
+    case groups = "分组"
+
+    var id: String { rawValue }
+}
+
+private enum SettingsPalette {
+    static let cardBg = Color(red: 0.961, green: 0.957, blue: 0.941)       // #F5F4F0 warm alabaster
+    static let recessedBg = Color(red: 0.918, green: 0.910, blue: 0.886)   // #EAE8E2 soft recessed strip
+    static let fieldBg = Color(red: 0.976, green: 0.973, blue: 0.961)      // #F9F8F5 crisp field fill
+    static let ink = Color(red: 0.086, green: 0.086, blue: 0.082)          // #161615 carbon ink
+    static let inkMuted = Color(red: 0.45, green: 0.44, blue: 0.42)
+    static let hairline = Color.black.opacity(0.10)
+    static let innerDivider = Color.black.opacity(0.08)
+    static let buttonBlack = Color(red: 0.055, green: 0.055, blue: 0.051)  // #0E0E0D matte black hero
+}
+
 struct SettingsView: View {
     @ObservedObject var store: TodoStore
     let onClose: () -> Void
 
     @State private var draft: AppSettings
+    @State private var activeTab: SettingsTab = .ai
     @State private var showDoubaoKey: Bool = false
     @State private var showAPIKey: Bool = false
 
@@ -21,6 +42,11 @@ struct SettingsView: View {
     @State private var launchAtLogin: Bool
     @State private var loginStatusNote: String?
 
+    @State private var newGroupName: String = ""
+    @State private var newGroupColor: TodoColorTag = .red
+    @State private var secretLogoTapCount: Int = 0
+    @State private var lastSecretLogoTapAt: Date = .distantPast
+
     init(store: TodoStore, onClose: @escaping () -> Void) {
         self.store = store
         self.onClose = onClose
@@ -29,330 +55,156 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // Section 1: Speech Recognition (ASR)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("1. 语音识别引擎（听写麦克风 → 文字）")
-                        .font(.headline)
-
-                    HStack(spacing: 8) {
-                        ForEach(SpeechEngineType.allCases) { engine in
-                            Button {
-                                draft.speechEngine = engine
-                                asrTestResult = nil
-                            } label: {
-                                Text(engine.displayName)
-                                    .font(.system(size: 12, weight: draft.speechEngine == engine ? .semibold : .regular))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5.5)
-                                    .background(draft.speechEngine == engine ? Color.accentColor : Color.secondary.opacity(0.14))
-                                    .foregroundColor(draft.speechEngine == engine ? .white : .primary)
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                    }
-
-                    if draft.speechEngine == .doubao {
-                        Text("把你在火山引擎「豆包语音」创建的 API Key 填到下面，WebSocket 地址与资源 ID 已自动预填。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-
-                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
-                            GridRow {
-                                Text("豆包 Key")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .frame(width: 78, alignment: .trailing)
-
-                                HStack(spacing: 6) {
-                                    Group {
-                                        if showDoubaoKey {
-                                            TextField("填入豆包语音 API Key", text: $draft.doubaoAPIKey)
-                                        } else {
-                                            SecureField("填入豆包语音 API Key", text: $draft.doubaoAPIKey)
-                                        }
-                                    }
-                                    .textFieldStyle(.roundedBorder)
-
-                                    Button {
-                                        showDoubaoKey.toggle()
-                                    } label: {
-                                        Image(systemName: showDoubaoKey ? "eye.slash" : "eye")
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-
-                            GridRow {
-                                Text("WS 地址")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .frame(width: 78, alignment: .trailing)
-                                TextField(AppSettings.defaultDoubaoWSURL, text: $draft.doubaoWebSocketURL)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                            }
-
-                            GridRow {
-                                Text("资源 ID")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .frame(width: 78, alignment: .trailing)
-                                TextField(AppSettings.defaultDoubaoResourceID, text: $draft.doubaoResourceID)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                runASRConnectionTest()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if isTestingASR {
-                                        ProgressView().controlSize(.small).scaleEffect(0.75)
-                                    }
-                                    Text(isTestingASR ? "测试中..." : "测试语音连接")
-                                }
-                            }
-                            .disabled(isTestingASR || !draft.hasDoubaoAPIKey)
-
-                            if let asrTestResult {
-                                Text(asrTestResult)
-                                    .font(.caption)
-                                    .foregroundColor(asrTestSucceeded ? .green : .red)
-                                    .lineLimit(2)
-                            }
-                        }
-                    } else {
-                        Toggle("优先使用 macOS 本地离线语音识别（如设备支持）", isOn: $draft.preferOnDeviceSpeech)
-                            .font(.system(size: 12.5))
-                    }
-
-                    // Dual-layer custom hotwords / proper nouns (fed to BOTH Doubao ASR + AI LLM!)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text("常用专有名词 / 热词（防同音词误识别）")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Text("同时生效于豆包听写 + AI 纠错")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        TextField("例如：智谱, GLM, 鸿蒙, 小红书, Monster（逗号或空格分隔）", text: $draft.customHotwords)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12))
-                    }
-                    .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 18) {
+            // Top Minimalist Header (Image 1: tiny matte-black square badge + brand name + crisp X)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(SettingsPalette.buttonBlack)
+                        .frame(width: 28, height: 28)
+                    MakerMiniMark(color: .white, size: 18, isLineStyle: true)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .onTapGesture {
+                    handleSecretLogoTap()
                 }
 
-                Divider()
+                Text("receipt todo")
+                    .font(.system(size: 15, weight: .semibold))
+                    .tracking(-0.2)
+                    .foregroundColor(SettingsPalette.ink)
 
-                // Section 2: LLM Todo Structuring Engine
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("2. AI 待办整理引擎（关键：去水话、纠错、拆任务、去重）")
-                        .font(.headline)
+                Spacer()
 
-                    Text("语音识别只负责把声音原样转成文字；必须在这里填入一个文本大模型 API Key（如火山方舟、DeepSeek、通义千问等），才能把一大段口语水话整理成干净的 To-Do List。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(SettingsPalette.inkMuted)
+                        .frame(width: 28, height: 28)
+                        .background(Color.black.opacity(0.04))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭设置 (Esc)")
+            }
 
-                    HStack(spacing: 5) {
-                        ForEach(LLMProviderPreset.allCases) { preset in
-                            Button {
-                                draft.provider = preset
-                                if preset != .custom {
-                                    draft.baseURL = preset.defaultBaseURL
-                                    draft.modelName = preset.defaultModel
-                                }
-                                llmTestResult = nil
-                            } label: {
-                                Text(preset.displayName)
-                                    .font(.system(size: 11.5, weight: draft.provider == preset ? .semibold : .regular))
-                                    .padding(.horizontal, 8.5)
-                                    .padding(.vertical, 5)
-                                    .background(draft.provider == preset ? Color.accentColor : Color.secondary.opacity(0.14))
-                                    .foregroundColor(draft.provider == preset ? .white : .primary)
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
+            // Soft Recessed 4-Tab Pill Strip (echoes Image 1's warm recessed summary block!)
+            HStack(spacing: 4) {
+                ForEach(SettingsTab.allCases) { tab in
+                    let selected = activeTab == tab
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            activeTab = tab
                         }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .foregroundColor(selected ? SettingsPalette.ink : SettingsPalette.inkMuted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 31)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .fill(selected ? Color.white : Color.clear)
+                                    .shadow(color: selected ? Color.black.opacity(0.07) : Color.clear, radius: 3, x: 0, y: 1)
+                            )
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(SettingsPalette.recessedBg)
+            )
 
-                    Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
-                        GridRow {
-                            Text("API Key")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(width: 78, alignment: .trailing)
-
-                            HStack(spacing: 6) {
-                                Group {
-                                    if showAPIKey {
-                                        TextField("选填：大模型 API Key", text: $draft.apiKey)
-                                    } else {
-                                        SecureField("选填：大模型 API Key", text: $draft.apiKey)
-                                    }
-                                }
-                                .textFieldStyle(.roundedBorder)
-
-                                Button {
-                                    showAPIKey.toggle()
-                                } label: {
-                                    Image(systemName: showAPIKey ? "eye.slash" : "eye")
-                                        .foregroundColor(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        GridRow {
-                            Text("接口地址")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(width: 78, alignment: .trailing)
-                            TextField("https://.../chat/completions", text: $draft.baseURL)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                        }
-
-                        GridRow {
-                            Text("模型名称")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(width: 78, alignment: .trailing)
-                            TextField("例如 doubao-1-5-pro-32k / deepseek-chat", text: $draft.modelName)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                        }
+            // Tab Body (clean, spacious, zero unnecessary scroll rubber-banding)
+            VStack(alignment: .leading, spacing: 14) {
+                switch activeTab {
+                case .voice:
+                    ScrollView(.vertical, showsIndicators: false) {
+                        voiceTabContent
+                            .padding(.bottom, 4)
                     }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            runLLMConnectionTest()
-                        } label: {
-                            HStack(spacing: 5) {
-                                if isTestingLLM {
-                                    ProgressView().controlSize(.small).scaleEffect(0.75)
-                                }
-                                Text(isTestingLLM ? "测试中..." : "测试整理接口")
-                            }
-                        }
-                        .disabled(isTestingLLM || !draft.hasAPIKey)
-
-                        if let llmTestResult {
-                            Text(llmTestResult)
-                                .font(.caption)
-                                .foregroundColor(llmTestSucceeded ? .green : .red)
-                                .lineLimit(2)
-                        }
+                case .ai:
+                    aiTabContent
+                case .prefs:
+                    prefsTabContent
+                case .groups:
+                    ScrollView(.vertical, showsIndicators: false) {
+                        groupsTabContent
+                            .padding(.bottom, 4)
                     }
                 }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-                Divider()
-
-                // Section 3: Widget Behavior
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("3. 小票浮窗偏好")
-                        .font(.headline)
-
-                    Toggle("始终置顶悬浮在其他窗口上方", isOn: $draft.alwaysOnTop)
-                    Toggle("开启打印机出纸与划掉音效", isOn: $draft.soundEnabled)
-                    Toggle("开启未完成催促感（进度条 / 呼吸灯 / 逾期计时与轻抖）", isOn: $draft.pushUrgeEnabled)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Toggle("全局快捷键唤醒语音记录", isOn: $draft.globalHotkeyEnabled)
-                            Spacer()
-                            if draft.globalHotkeyEnabled {
-                                ShortcutRecorderControl(hotkey: $draft.globalHotkey)
-                            }
-                        }
-
-                        if draft.globalHotkeyEnabled {
-                            Text("点击右侧框后直接按下任意单键（如 F5、右 ⌥、Fn）或组合键（按 Esc 取消），也可点下拉选预设。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            if draft.globalHotkey.isPlainTypingSingleKey {
-                                Text("⚠️ 单按常用字母/空格可能影响其他软件打字，更推荐 F5、单按右 ⌥ / Fn 或组合键。")
-                                    .font(.caption)
-                                    .foregroundColor(.orange)
-                            } else if draft.globalHotkey.isSingleModifier && !AXIsProcessTrusted() {
-                                HStack(spacing: 6) {
-                                    Text("提示：单修饰键（如右 ⌥ / Fn）在其他软件中全局响应需开启「辅助功能」权限。")
-                                        .font(.caption)
-                                        .foregroundColor(.orange)
-                                    Button("去开启") {
-                                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                                            NSWorkspace.shared.open(url)
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .buttonStyle(.link)
-                                }
-                            }
-                        }
-                    }
-
-                    Toggle("登录 Mac 时自动启动", isOn: Binding(
-                        get: { launchAtLogin },
-                        set: { newValue in
-                            let err = store.setLaunchAtLogin(newValue)
-                            if let err {
-                                loginStatusNote = err
-                                launchAtLogin = store.isLaunchAtLoginEnabled
-                            } else {
-                                launchAtLogin = newValue
-                                loginStatusNote = newValue ? "已开启开机自启" : "已关闭开机自启"
-                            }
-                        }
-                    ))
-
-                    if let loginStatusNote {
-                        Text(loginStatusNote)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("重置小票到屏幕右上角") {
-                            store.resetWindowPosition()
-                        }
-
-                        Button("清空今日全部待办") {
-                            showClearAllConfirm = true
-                        }
-                        .foregroundColor(.red)
-                        .disabled(store.receipt.items.isEmpty)
-
-                        Spacer()
-                    }
-                    .padding(.top, 2)
+            // Hero Matte-Black Save Button + Discreet Bottom Caption Links (Exact Image-1 Signature!)
+            VStack(spacing: 10) {
+                Button {
+                    store.updateSettings(draft)
+                    store.showToast("设置已保存", duration: 1.8)
+                    onClose()
+                } label: {
+                    Text("保存设置")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .tracking(0.3)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(SettingsPalette.buttonBlack)
+                        )
                 }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.defaultAction)
 
-                Divider()
+                HStack(spacing: 10) {
+                    Button("重置小票位置") {
+                        store.resetWindowPosition()
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(SettingsPalette.inkMuted)
 
-                // Footer buttons
-                HStack {
+                    Text("·")
+                        .foregroundColor(SettingsPalette.inkMuted.opacity(0.5))
+
+                    Button("清空今日待办") {
+                        showClearAllConfirm = true
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(store.receipt.items.isEmpty ? SettingsPalette.inkMuted.opacity(0.45) : SettingsPalette.inkMuted)
+                    .disabled(store.receipt.items.isEmpty)
+
+                    Text("·")
+                        .foregroundColor(SettingsPalette.inkMuted.opacity(0.5))
+
                     Button("退出小票待办") {
                         NSApp.terminate(nil)
                     }
-                    .foregroundColor(.red)
-
-                    Spacer()
-                    Button("取消") {
-                        onClose()
-                    }
-                    Button("保存") {
-                        store.updateSettings(draft)
-                        store.showToast("设置已保存", duration: 1.8)
-                        onClose()
-                    }
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.plain)
+                    .foregroundColor(ReceiptTheme.stampRed.opacity(0.85))
                 }
+                .font(.system(size: 11, weight: .medium))
+                .frame(maxWidth: .infinity)
             }
-            .padding(18)
         }
-        .frame(width: 500, height: 645)
+        .padding(24)
+        .frame(width: 444, height: 606)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(SettingsPalette.cardBg)
+                .shadow(color: Color.black.opacity(0.24), radius: 26, x: 0, y: 14)
+                .shadow(color: Color.black.opacity(0.08), radius: 5, x: 0, y: 2)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color.black.opacity(0.08), lineWidth: 1)
+        )
+        .padding(24) // Transparent margin so card drop shadow never clips inside frameless SettingsCardPanel
         .alert("确认清空今日全部待办？", isPresented: $showClearAllConfirm) {
             Button("取消", role: .cancel) {}
             Button("全部清除", role: .destructive) {
@@ -362,6 +214,738 @@ struct SettingsView: View {
             Text("将清除今天小票上的全部 \(store.receipt.totalCount) 条待办（包含未完成与已完成项），清除后无法撤销。")
         }
     }
+
+    // MARK: - Tab 1: Voice (ASR)
+
+    private var voiceTabContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            fieldSection(label: "语音识别引擎") {
+                HStack(spacing: 0) {
+                    ForEach(Array(SpeechEngineType.allCases.enumerated()), id: \.element.id) { idx, engine in
+                        let selected = draft.speechEngine == engine
+                        Button {
+                            draft.speechEngine = engine
+                            asrTestResult = nil
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(engine.displayName)
+                                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                            }
+                            .foregroundColor(selected ? SettingsPalette.ink : SettingsPalette.inkMuted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(selected ? Color.black.opacity(0.045) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx == 0 {
+                            Rectangle()
+                                .fill(SettingsPalette.innerDivider)
+                                .frame(width: 1, height: 38)
+                        }
+                    }
+                }
+            }
+
+            if draft.speechEngine == .doubao {
+                fieldSection(label: "豆包语音凭据") {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 8) {
+                            Group {
+                                if showDoubaoKey {
+                                    TextField("填入豆包语音 API Key", text: $draft.doubaoAPIKey)
+                                } else {
+                                    SecureField("填入豆包语音 API Key", text: $draft.doubaoAPIKey)
+                                }
+                            }
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundColor(SettingsPalette.ink)
+
+                            Button {
+                                showDoubaoKey.toggle()
+                            } label: {
+                                Image(systemName: showDoubaoKey ? "eye.slash" : "eye")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(SettingsPalette.inkMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(height: 38)
+
+                        hairlineDivider
+
+                        HStack(spacing: 0) {
+                            TextField(AppSettings.defaultDoubaoResourceID, text: $draft.doubaoResourceID)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(SettingsPalette.inkMuted)
+                                .padding(.horizontal, 13)
+                                .frame(height: 36)
+
+                            Rectangle()
+                                .fill(SettingsPalette.innerDivider)
+                                .frame(width: 1, height: 36)
+
+                            TextField(AppSettings.defaultDoubaoWSURL, text: $draft.doubaoWebSocketURL)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(SettingsPalette.inkMuted)
+                                .padding(.horizontal, 13)
+                                .frame(height: 36)
+                        }
+                    }
+                }
+
+                recessedActionBar(
+                    subtitle: asrTestResult ?? "验证豆包语音实时识别连通性",
+                    subtitleColor: asrTestResult == nil ? SettingsPalette.inkMuted : (asrTestSucceeded ? Color(red: 0.12, green: 0.56, blue: 0.30) : ReceiptTheme.stampRed),
+                    actionTitle: isTestingASR ? "测试中..." : "测试连接 →",
+                    isLoading: isTestingASR,
+                    disabled: isTestingASR || !draft.hasDoubaoAPIKey
+                ) {
+                    runASRConnectionTest()
+                }
+            } else {
+                fieldSection(label: "系统听写偏好") {
+                    minimalToggleRow(
+                        title: "优先使用 macOS 本地离线识别",
+                        subtitle: "如当前设备支持离线听写",
+                        isOn: $draft.preferOnDeviceSpeech
+                    )
+                }
+            }
+
+            fieldSection(label: "专有名词 / 热词（防同音误识别）") {
+                TextField("例如：智谱, GLM, 鸿蒙, 小红书（逗号或空格分隔）", text: $draft.customHotwords)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(SettingsPalette.ink)
+                    .padding(.horizontal, 13)
+                    .frame(height: 36)
+            }
+
+            fieldSection(label: "全局唤醒快捷键") {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("随时轻按开始语音记录")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(SettingsPalette.ink)
+                        Spacer()
+                        MinimalBlackSwitch(isOn: $draft.globalHotkeyEnabled)
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 38)
+
+                    if draft.globalHotkeyEnabled {
+                        hairlineDivider
+
+                        HStack {
+                            Text("触发按键")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(SettingsPalette.inkMuted)
+                            Spacer()
+                            ShortcutRecorderControl(hotkey: $draft.globalHotkey)
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                    }
+                }
+            }
+
+            if draft.globalHotkeyEnabled {
+                if draft.globalHotkey.isPlainTypingSingleKey {
+                    Text("⚠️ 单按常用字母/空格可能影响打字，推荐 F5、单按右 ⌥ / Fn 或组合键。")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(ReceiptTheme.accentWarm)
+                        .padding(.horizontal, 2)
+                } else if draft.globalHotkey.isSingleModifier && !AXIsProcessTrusted() {
+                    HStack(spacing: 6) {
+                        Text("单修饰键全局响应需开启「辅助功能」权限")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(ReceiptTheme.accentWarm)
+                        Button("去开启 →") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(SettingsPalette.ink)
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 2: AI Structuring (LLM)
+
+    private var aiTabContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("大模型服务商")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(SettingsPalette.inkMuted)
+                    .padding(.leading, 2)
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 3), spacing: 7) {
+                    ForEach(LLMProviderPreset.allCases) { preset in
+                        let selected = draft.provider == preset
+                        Button {
+                            draft.provider = preset
+                            if preset != .custom {
+                                draft.baseURL = preset.defaultBaseURL
+                                draft.modelName = preset.defaultModel
+                            }
+                            llmTestResult = nil
+                        } label: {
+                            Text(preset.displayName)
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                .foregroundColor(selected ? .white : SettingsPalette.inkMuted)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                        .fill(selected ? SettingsPalette.buttonBlack : SettingsPalette.fieldBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                        .stroke(selected ? Color.clear : SettingsPalette.hairline, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Image-1 signature combined input block (API Key on top, BaseURL | Model split on bottom)
+            fieldSection(label: "接口配置") {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Group {
+                            if showAPIKey {
+                                TextField("填入大模型 API Key（用于去水话、拆任务、纠错）", text: $draft.apiKey)
+                            } else {
+                                SecureField("填入大模型 API Key（用于去水话、拆任务、纠错）", text: $draft.apiKey)
+                            }
+                        }
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(SettingsPalette.ink)
+
+                        Button {
+                            showAPIKey.toggle()
+                        } label: {
+                            Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(SettingsPalette.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 40)
+
+                    hairlineDivider
+
+                    HStack(spacing: 0) {
+                        TextField("https://.../chat/completions", text: $draft.baseURL)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(SettingsPalette.inkMuted)
+                            .padding(.horizontal, 13)
+                            .frame(height: 38)
+
+                        Rectangle()
+                            .fill(SettingsPalette.innerDivider)
+                            .frame(width: 1, height: 38)
+
+                        TextField("模型名", text: $draft.modelName)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(SettingsPalette.ink)
+                            .padding(.horizontal, 12)
+                            .frame(width: 138, height: 38)
+                    }
+                }
+            }
+
+            recessedActionBar(
+                subtitle: llmTestResult ?? "验证当前模型能否正常整理语音待办",
+                subtitleColor: llmTestResult == nil ? SettingsPalette.inkMuted : (llmTestSucceeded ? Color(red: 0.12, green: 0.56, blue: 0.30) : ReceiptTheme.stampRed),
+                actionTitle: isTestingLLM ? "测试中..." : "测试接口 →",
+                isLoading: isTestingLLM,
+                disabled: isTestingLLM || !draft.hasAPIKey
+            ) {
+                runLLMConnectionTest()
+            }
+
+            Text("配置任意文本大模型 API Key 后，语音输入与「一键整理」会自动帮你去水话、纠正同音字并拆分多条待办。")
+                .font(.system(size: 11))
+                .foregroundColor(SettingsPalette.inkMuted)
+                .lineSpacing(3)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    // MARK: - Tab 3: Ultra-Clean Preferences (Single Dock-Style Auto-Hide Toggle)
+
+    private var prefsTabContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            fieldSection(label: "窗口") {
+                VStack(spacing: 0) {
+                    minimalToggleRow(
+                        title: "自动收起小票",
+                        subtitle: "像 Mac 程序坞一样：鼠标移到金属槽自动展开，移开自动收回",
+                        isOn: Binding(
+                            get: { draft.hoverAutoExpand },
+                            set: { enabled in
+                                draft.hoverAutoExpand = enabled
+                                // Unified Dock-style behavior (zero confusing sub-modes!)
+                                draft.hoverPinOnClick = false
+                            }
+                        )
+                    )
+                    hairlineDivider
+                    minimalToggleRow(title: "始终置顶悬浮", isOn: $draft.alwaysOnTop)
+                    hairlineDivider
+                    minimalToggleRow(
+                        title: "登录 Mac 时自动启动",
+                        subtitle: loginStatusNote,
+                        isOn: Binding(
+                            get: { launchAtLogin },
+                            set: { newValue in
+                                let err = store.setLaunchAtLogin(newValue)
+                                if let err {
+                                    loginStatusNote = err
+                                    launchAtLogin = store.isLaunchAtLoginEnabled
+                                } else {
+                                    launchAtLogin = newValue
+                                    loginStatusNote = newValue ? "已开启开机自启" : "已关闭开机自启"
+                                }
+                            }
+                        )
+                    )
+                }
+            }
+
+            fieldSection(label: "提示与音效") {
+                VStack(spacing: 0) {
+                    minimalToggleRow(title: "操作音效", isOn: $draft.soundEnabled)
+                    hairlineDivider
+                    minimalToggleRow(
+                        title: "进度条与逾期轻提醒",
+                        subtitle: "底部显示当日进度，逾期时顶部红灯轻提示",
+                        isOn: $draft.pushUrgeEnabled
+                    )
+                }
+            }
+
+            if draft.makerStudioUnlocked {
+                secretMakerStampBoxSection
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+    }
+
+    private func handleSecretLogoTap() {
+        let now = Date()
+        if now.timeIntervalSince(lastSecretLogoTapAt) > 2.2 {
+            secretLogoTapCount = 1
+        } else {
+            secretLogoTapCount += 1
+        }
+        lastSecretLogoTapAt = now
+
+        if secretLogoTapCount >= 5 {
+            secretLogoTapCount = 0
+            let nextState = !draft.makerStudioUnlocked
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                draft.makerStudioUnlocked = nextState
+                if nextState {
+                    activeTab = .prefs
+                }
+            }
+            store.setMakerStudioUnlocked(nextState)
+        }
+    }
+
+    private var secretMakerStampBoxSection: some View {
+        let currentOverride = store.receipt.customStampID
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("作者印章盒 · 当日核销章（\(store.receipt.dateString.suffix(5))）")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(SettingsPalette.inkMuted)
+                    .padding(.leading, 2)
+                Spacer()
+                Button("隐藏") {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        draft.makerStudioUnlocked = false
+                    }
+                    store.setMakerStudioUnlocked(false)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(SettingsPalette.inkMuted)
+                .help("隐藏作者印章盒（再连点左上角图标 5 次可重新打开）")
+            }
+
+            HStack(spacing: 6) {
+                // Option 0: Daily Blind-Box
+                let isRandom = (currentOverride == nil)
+                Button {
+                    store.setCustomStampForCurrentReceipt(nil)
+                } label: {
+                    VStack(spacing: 4) {
+                        ZStack {
+                            Circle()
+                                .strokeBorder(
+                                    isRandom ? SettingsPalette.ink : Color.black.opacity(0.18),
+                                    style: StrokeStyle(lineWidth: 1.4, dash: [3, 2.5])
+                                )
+                                .frame(width: 34, height: 34)
+                            Image(systemName: "dice.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(isRandom ? SettingsPalette.ink : SettingsPalette.inkMuted)
+                        }
+                        Text("盲盒")
+                            .font(.system(size: 10.5, weight: isRandom ? .bold : .medium))
+                            .foregroundColor(isRandom ? SettingsPalette.ink : SettingsPalette.inkMuted)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isRandom ? Color.white : Color.clear)
+                            .shadow(color: isRandom ? Color.black.opacity(0.06) : .clear, radius: 2, y: 1)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(isRandom ? SettingsPalette.ink.opacity(0.28) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                // Options 1..4: Each real crimson stamp preview
+                ForEach(MakerStampVariant.allCases) { variant in
+                    let selected = (currentOverride == variant.rawValue)
+                    Button {
+                        store.setCustomStampForCurrentReceipt(variant.rawValue)
+                    } label: {
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .topTrailing) {
+                                if let img = MakerBrand.stampImage(for: variant) {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .scaledToFit()
+                                        .frame(width: 34, height: 34)
+                                } else {
+                                    Circle()
+                                        .stroke(MakerBrand.stampCrimson, lineWidth: 1.5)
+                                        .frame(width: 34, height: 34)
+                                }
+
+                                if variant.isRareEasterEgg {
+                                    Circle()
+                                        .fill(MakerBrand.stampCrimson)
+                                        .frame(width: 6, height: 6)
+                                        .offset(x: 2, y: -1)
+                                }
+                            }
+
+                            Text(variant.shortLabel)
+                                .font(.system(size: 10.5, weight: selected ? .bold : .medium))
+                                .foregroundColor(selected ? MakerBrand.stampCrimson : SettingsPalette.inkMuted)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(selected ? Color.white : Color.clear)
+                                .shadow(color: selected ? Color.black.opacity(0.06) : .clear, radius: 2, y: 1)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(selected ? MakerBrand.stampCrimson.opacity(0.45) : Color.clear, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(variant.menuTitle)
+                }
+            }
+            .padding(6)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(SettingsPalette.fieldBg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(SettingsPalette.hairline, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - Tab 4: Custom Groups (Image-2 Style)
+
+    private var groupsTabContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            fieldSection(label: "自定义分组（小票上显示为 ● 组名 0/2 ─── ›）") {
+                VStack(spacing: 0) {
+                    if draft.customGroups.isEmpty {
+                        Text("暂无自定义分组，小票保持纯净无分组模式")
+                            .font(.system(size: 12))
+                            .foregroundColor(SettingsPalette.inkMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 18)
+                    } else {
+                        ForEach(Array(draft.customGroups.enumerated()), id: \.element.id) { idx, group in
+                            HStack(spacing: 10) {
+                                // Click dot to cycle color smoothly
+                                Button {
+                                    let colors = TodoColorTag.selectableColors
+                                    if let cur = colors.firstIndex(of: group.dotColor) {
+                                        draft.customGroups[idx].dotColor = colors[(cur + 1) % colors.count]
+                                    } else {
+                                        draft.customGroups[idx].dotColor = .red
+                                    }
+                                } label: {
+                                    Circle()
+                                        .fill(group.dotColor.dotColor)
+                                        .frame(width: 10, height: 10)
+                                        .padding(4)
+                                        .background(Color.black.opacity(0.04))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击切换圆点颜色")
+
+                                TextField("分组名", text: Binding(
+                                    get: { draft.customGroups[idx].name },
+                                    set: { draft.customGroups[idx].name = $0 }
+                                ))
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(SettingsPalette.ink)
+
+                                Spacer()
+
+                                if draft.customGroups.count > 1 {
+                                    HStack(spacing: 2) {
+                                        Button {
+                                            guard idx > 0 else { return }
+                                            withAnimation(.easeOut(duration: 0.18)) {
+                                                draft.customGroups.swapAt(idx, idx - 1)
+                                            }
+                                        } label: {
+                                            Image(systemName: "arrow.up")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundColor(idx == 0 ? SettingsPalette.inkMuted.opacity(0.32) : SettingsPalette.inkMuted)
+                                                .frame(width: 20, height: 22)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(idx == 0)
+                                        .help("提高分组优先级")
+
+                                        Button {
+                                            guard idx < draft.customGroups.count - 1 else { return }
+                                            withAnimation(.easeOut(duration: 0.18)) {
+                                                draft.customGroups.swapAt(idx, idx + 1)
+                                            }
+                                        } label: {
+                                            Image(systemName: "arrow.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundColor(idx == draft.customGroups.count - 1 ? SettingsPalette.inkMuted.opacity(0.32) : SettingsPalette.inkMuted)
+                                                .frame(width: 20, height: 22)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(idx == draft.customGroups.count - 1)
+                                        .help("降低分组优先级")
+                                    }
+                                }
+
+                                Button {
+                                    draft.customGroups.removeAll { $0.id == group.id }
+                                } label: {
+                                    Text("移除")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(SettingsPalette.inkMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help("删除分组（不会删除里面的待办）")
+                            }
+                            .padding(.horizontal, 13)
+                            .frame(height: 40)
+
+                            if idx < draft.customGroups.count - 1 {
+                                hairlineDivider
+                            }
+                        }
+                    }
+
+                    hairlineDivider
+
+                    // Inline add new group row
+                    HStack(spacing: 9) {
+                        Button {
+                            let colors = TodoColorTag.selectableColors
+                            if let cur = colors.firstIndex(of: newGroupColor) {
+                                newGroupColor = colors[(cur + 1) % colors.count]
+                            } else {
+                                newGroupColor = .red
+                            }
+                        } label: {
+                            Circle()
+                                .fill(newGroupColor.dotColor)
+                                .frame(width: 10, height: 10)
+                                .padding(4)
+                                .background(Color.black.opacity(0.05))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击切换新分组圆点颜色")
+
+                        TextField("输入新分组名称（如 优先 / 工作 / 生活）...", text: $newGroupName)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(SettingsPalette.ink)
+                            .onSubmit {
+                                appendDraftGroup()
+                            }
+
+                        Button {
+                            appendDraftGroup()
+                        } label: {
+                            Text("添加")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SettingsPalette.inkMuted : SettingsPalette.ink)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 40)
+                    .background(Color.black.opacity(0.02))
+                }
+            }
+
+            Text("提示：如果不需要分组，保持列表为空即可；建好分组后，可以直接在小票上拖动任意待办跨组归类，删除分组也不会丢失待办。")
+                .font(.system(size: 11))
+                .foregroundColor(SettingsPalette.inkMuted)
+                .lineSpacing(3)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    private func appendDraftGroup() {
+        let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draft.customGroups.append(TodoGroup(name: trimmed, dotColor: newGroupColor, isCollapsed: false))
+        newGroupName = ""
+        let colors = TodoColorTag.selectableColors
+        newGroupColor = colors[draft.customGroups.count % colors.count]
+    }
+
+    // MARK: - Reusable Image-1 Building Blocks
+
+    @ViewBuilder
+    private func fieldSection<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(SettingsPalette.inkMuted)
+                .padding(.leading, 2)
+
+            content()
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(SettingsPalette.fieldBg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(SettingsPalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(SettingsPalette.innerDivider)
+            .frame(height: 1)
+    }
+
+    private func minimalToggleRow(title: String, subtitle: String? = nil, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(SettingsPalette.ink)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(SettingsPalette.inkMuted)
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            MinimalBlackSwitch(isOn: isOn)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, subtitle == nil ? 10 : 9)
+    }
+
+    private func recessedActionBar(
+        subtitle: String,
+        subtitleColor: Color,
+        actionTitle: String,
+        isLoading: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Text(subtitle)
+                .font(.system(size: 11.5))
+                .foregroundColor(subtitleColor)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                    }
+                    Text(actionTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(disabled ? SettingsPalette.inkMuted : SettingsPalette.ink)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(SettingsPalette.recessedBg)
+        )
+    }
+
+    // MARK: - Connection Tests
 
     private func runASRConnectionTest() {
         isTestingASR = true
@@ -406,6 +990,33 @@ struct SettingsView: View {
     }
 }
 
+// MARK: - Custom Matte-Black Minimalist Toggle Switch (Matches Image 1 Aesthetic)
+
+private struct MinimalBlackSwitch: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
+                isOn.toggle()
+            }
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(isOn ? SettingsPalette.buttonBlack : Color.black.opacity(0.16))
+                    .frame(width: 34, height: 19)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 15, height: 15)
+                    .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 1)
+                    .padding(2)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Interactive Global Shortcut Recorder (Click to Record Any Key Combo + Presets)
 
 private struct ShortcutRecorderControl: View {
@@ -426,28 +1037,20 @@ private struct ShortcutRecorderControl: View {
                     startRecording()
                 }
             } label: {
-                Text(isRecording ? "按下单键或组合键..." : hotkey.displaySymbols)
+                Text(isRecording ? "按下按键..." : hotkey.displaySymbols)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(isRecording ? .accentColor : .primary)
+                    .foregroundColor(isRecording ? .white : SettingsPalette.ink)
                     .padding(.horizontal, 10)
-                    .frame(minWidth: 108)
-                    .frame(height: 24)
+                    .frame(minWidth: 96)
+                    .frame(height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isRecording ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(
-                                isRecording ? Color.accentColor : Color.primary.opacity(0.18),
-                                lineWidth: isRecording ? 1.5 : 0.8
-                            )
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isRecording ? SettingsPalette.buttonBlack : SettingsPalette.recessedBg)
                     )
             }
             .buttonStyle(.plain)
             .help(isRecording ? "按下单键（如 F5、右 ⌥、Fn）或组合键，按 Esc 取消" : "点击后按下自定义单键或组合键")
 
-            // Quick presets menu for effortless 1-click conflict avoidance
             Menu {
                 ForEach(GlobalHotkeyConfig.presets, id: \.label) { preset in
                     Button {
@@ -465,16 +1068,16 @@ private struct ShortcutRecorderControl: View {
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9.5, weight: .bold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 22, height: 24)
+                    .foregroundColor(SettingsPalette.inkMuted)
+                    .frame(width: 24, height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(SettingsPalette.recessedBg)
                     )
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .frame(width: 22)
+            .frame(width: 24)
             .help("选择常用快捷键预设")
 
             if hotkey != .defaultOptionSpace && !isRecording {
@@ -483,8 +1086,8 @@ private struct ShortcutRecorderControl: View {
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                        .frame(width: 20, height: 24)
+                        .foregroundColor(SettingsPalette.inkMuted)
+                        .frame(width: 22, height: 26)
                 }
                 .buttonStyle(.plain)
                 .help("恢复默认 ⌥ Space")
@@ -504,7 +1107,6 @@ private struct ShortcutRecorderControl: View {
 
         let relevantMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift, .function]
 
-        // 1. Capture any key combination OR single regular key (e.g. F5, `, etc.)
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             pendingModifierInvalidated = true
             if event.keyCode == UInt16(kVK_Escape) {
@@ -522,7 +1124,6 @@ private struct ShortcutRecorderControl: View {
             return nil
         }
 
-        // 2. Capture single modifier key tap-and-release (e.g. tapping 右 ⌥ or Fn 🌐 alone!)
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
             let code = UInt32(event.keyCode)
             guard let flag = GlobalHotkeyConfig.modifierFlag(for: code) else { return event }

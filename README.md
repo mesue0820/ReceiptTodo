@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-14.0%2B-1F2328?style=flat-square&labelColor=57606A" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/芯片-Apple%20Silicon-1F2328?style=flat-square&labelColor=57606A" alt="Apple Silicon" />
-  <img src="https://img.shields.io/badge/体积-853%20KB-1F2328?style=flat-square&labelColor=57606A" alt="853 KB" />
+  <img src="https://img.shields.io/badge/体积-2.4%20MB-1F2328?style=flat-square&labelColor=57606A" alt="2.4 MB" />
   <img src="https://img.shields.io/badge/开源协议-MIT-1F2328?style=flat-square&labelColor=57606A" alt="MIT License" />
 </p>
 
@@ -19,12 +19,12 @@
 <h3 align="center">下载 ReceiptTodo</h3>
 
 <p align="center">
-  免费开源 · 仅 853 KB · 无需注册账号，解压即用
+  免费开源 · 仅 2.4 MB · 无需注册账号，解压即用
 </p>
 
 <p align="center">
   <a href="https://github.com/mesue0820/ReceiptTodo/releases/latest">
-    <img src="https://img.shields.io/badge/下载_macOS_版本-v1.0.0_(.zip)-111111?style=for-the-badge&logo=apple&logoColor=white&labelColor=3A3F47" alt="下载 macOS 版本" />
+    <img src="https://img.shields.io/badge/下载_macOS_版本-v1.1.0_(.zip)-111111?style=for-the-badge&logo=apple&logoColor=white&labelColor=3A3F47" alt="下载 macOS 版本" />
   </a>
 </p>
 
@@ -74,11 +74,12 @@
 
 ## 你能用它做什么
 
-- **随时开口记待办**：按下全局快捷键（默认 `Option + Space`，可在设置里自由录制或切换其他组合键）随口说几句，自动整理成清爽待办；也可以直接说「把吃午饭划掉」「把周报改到下午 4 点」。
-- **像真纸一样的打卡手感**：打勾伴随真实钢笔划纸声与红线核销；全部完成后盖上红色 `PAID · 今日已核销` 印章，自动记录连续打卡天数。
-- **到点醒目提醒**：有时间的事项按先后排在上方，到点顶部浮现高对比黑条，一键划掉或顺延 10 分钟。
-- **撕票出图发朋友圈**：晚上亲手把今日小票撕下，直接呈现无边框 3x 高清打卡图，支持切换背景色、隐藏未完成项、一键复制发微信或隔空投送到手机。
-- **贴心收尾与复原**：撕完后小票收短成清爽的 `NEXT ROLL` 明日新纸头；手滑撕早了随时一键恢复，也能翻看任意一天的历史小票或一键复制已完成事项写日报。
+- **随时开口记待办**：按下全局快捷键（默认 `Option + Space`，可在设置里自由录制或切换单键/组合键）随口说几句，或直接在列表底部无缝行内输入；支持 AI 自动去水话、热词纠错、语音指令划掉/改时间。
+- **自由分组、子待办与整块荧光标色**：支持极简自定义折叠分组（可整组上下拖拽排优先级、配置 AI Key 后自动归类分组，无 Key 时本地关键词智能兜底）、大待办套小待办、5 色柔和荧光笔整块标色，以及全局自由拖拽排序。
+- **单条死磕倒计时 & 自定义快捷外显**：点击待办旁的 `⏱` 立即切入黑底大字单条专注倒计时（支持 `15m / 25m / 45m` 快捷切换）；点击 `···` 菜单内各项右侧小圆圈，即可全局自由切换哪些常用功能外显在行尾。
+- **像真纸一样的打卡手感与朱红盲盒核销章**：全套真实拟物音效（钢笔划纸、出纸轻滑、清脆录入）；全部完成后在右下角斜压一枚**手刻朱红印泥大圆核销章**（内含 2 枚常驻主形象 + 2 枚低概率隐藏彩蛋盲盒），并自动记录连续打卡天数。
+- **到点醒目提醒 & 跨天顺延**：到点顶部浮现高对比黑条提醒，一键划掉或顺延 10 分钟；未完成事项跨周末也不会丢，次日以低压力单行虚线票根询问是否顺延。
+- **撕票出图发朋友圈**：晚上亲手把今日小票沿顶部锯齿线撕下，直接呈现无边框 3x 高清打卡图（自带同款朱红大圆核销章），支持切换背景色、隐藏未完成项、一键复制发微信或隔空投送到手机。
 
 ---
 
@@ -146,7 +147,7 @@ open build/ReceiptTodo.app
 如需打包用于分发的 Release `.zip`：
 
 ```bash
-./Scripts/package_release.sh v1.0.0
+./Scripts/package_release.sh v1.1.0
 ```
 
 </details>

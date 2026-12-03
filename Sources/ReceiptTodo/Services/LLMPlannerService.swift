@@ -4,11 +4,13 @@ struct PlannedTodoDTO: Codable {
     let title: String
     let timeHint: String?
     let scheduledTime: String? // Optional exact 24h "HH:mm", e.g. "12:00", "15:30"
+    let groupName: String?     // Optional exact custom group name if user has custom groups
 
-    init(title: String, timeHint: String?, scheduledTime: String? = nil) {
+    init(title: String, timeHint: String?, scheduledTime: String? = nil, groupName: String? = nil) {
         self.title = title
         self.timeHint = timeHint
         self.scheduledTime = scheduledTime
+        self.groupName = groupName
     }
 }
 
@@ -177,9 +179,19 @@ final class LLMPlannerService {
             ? "（今日暂无已有待办）"
             : existingTitles.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
 
+        let groupNames = settings.customGroups.map(\.name)
+        let groupSection = groupNames.isEmpty
+            ? ""
+            : """
+
+            【用户当前自定义分组（自动归类规则）】
+            可选分组名：\(groupNames.joined(separator: "、"))
+            请为 items 中每条待办增加可选字段 "groupName"：如果该任务明显属于以上某个分组，请填入完全一致的分组名；如果都不明显属于，填 null（归入「其他」）。
+            """
+
         let userPrompt = """
         【当前时间】\(nowLabel)
-        \(hotwordsSection)
+        \(hotwordsSection)\(groupSection)
         【今日已有待办（避免重复生成）】
         \(existingContext)
 
@@ -243,9 +255,19 @@ final class LLMPlannerService {
             ? ""
             : "\n【用户常用专有名词词典（遇到同音/近音错别字请优先纠正为以下写法）】\n\(hotwordsList.joined(separator: "、"))\n"
 
+        let groupNames = settings.customGroups.map(\.name)
+        let groupSection = groupNames.isEmpty
+            ? ""
+            : """
+
+            【用户当前自定义分组（自动归类规则）】
+            可选分组名：\(groupNames.joined(separator: "、"))
+            请为每条待办增加可选字段 "groupName"：如果明显属于以上某个分组，请填入完全一致的分组名；都不明显属于则填 null（归入「其他」）。
+            """
+
         let userPrompt = """
         【当前时间】\(TodoItem.formatMinutes(TimeParser.currentMinutesOfDay()))
-        \(hotwordsSection)
+        \(hotwordsSection)\(groupSection)
         请帮我把下面这批凌乱的「今日未完成待办」重新彻底整理：
         - 去掉所有水话、口语寒暄，按词典和语境修正语音错别字；
         - 把粘在一条里的多个任务拆分独立，确保每个时间点只绑定对应的单条任务、不串行；
@@ -265,6 +287,135 @@ final class LLMPlannerService {
             settings: settings
         )
         return actions.items
+    }
+
+    /// Fast lightweight AI group classifier for a single manually-added todo (returns matching group ID or nil for「其他」).
+    func classifyTodoGroup(
+        title: String,
+        groups: [TodoGroup],
+        settings: AppSettings
+    ) async -> UUID? {
+        guard settings.hasAPIKey, !groups.isEmpty else {
+            return suggestGroupLocally(title: title, groups: groups)
+        }
+        guard let url = URL(string: settings.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return suggestGroupLocally(title: title, groups: groups)
+        }
+
+        let groupNames = groups.map(\.name)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+
+        let model = settings.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldDisableThinking = settings.baseURL.lowercased().contains("volces.com")
+            && (model.lowercased().contains("seed") || model.lowercased().contains("thinking"))
+
+        let sysPrompt = "你是极简待办分类器。给定一条待办和用户的自定义分组列表，只输出最匹配的一个分组原名；如果都不明显匹配，只输出「其他」。不要输出任何解释或标点。"
+        let usrPrompt = "可选分组：\(groupNames.joined(separator: "、"))\n待办：\(title)"
+
+        let body = ChatRequest(
+            model: model,
+            messages: [
+                .init(role: "system", content: sysPrompt),
+                .init(role: "user", content: usrPrompt)
+            ],
+            temperature: 0.0,
+            thinking: shouldDisableThinking ? .init(type: "disabled") : nil
+        )
+        guard let encoded = try? JSONEncoder().encode(body) else {
+            return suggestGroupLocally(title: title, groups: groups)
+        }
+        request.httpBody = encoded
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return suggestGroupLocally(title: title, groups: groups)
+            }
+            let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+            guard var answer = decoded.choices.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !answer.isEmpty else {
+                return suggestGroupLocally(title: title, groups: groups)
+            }
+            if let thinkRegex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: .caseInsensitive) {
+                answer = thinkRegex.stringByReplacingMatches(
+                    in: answer,
+                    range: NSRange(answer.startIndex..., in: answer),
+                    withTemplate: ""
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let cleaned = answer.trimmingCharacters(in: CharacterSet(charactersIn: "「」\"'《》【】 。，.!！\n\r\t"))
+            if cleaned == "其他" || cleaned.lowercased() == "other" || cleaned.lowercased() == "null" || cleaned == "无" {
+                return nil
+            }
+            return matchGroupID(forName: cleaned, in: groups)
+        } catch {
+            return suggestGroupLocally(title: title, groups: groups)
+        }
+    }
+
+    func matchGroupID(forName rawName: String?, in groups: [TodoGroup]) -> UUID? {
+        guard let rawName else { return nil }
+        let cleaned = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty, cleaned != "其他", cleaned != "未分组", cleaned != "other", cleaned != "null" else {
+            return nil
+        }
+        if let exact = groups.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleaned }) {
+            return exact.id
+        }
+        if let contains = groups.first(where: {
+            let g = $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !g.isEmpty && (cleaned.contains(g) || g.contains(cleaned))
+        }) {
+            return contains.id
+        }
+        return nil
+    }
+
+    /// Zero-cost local Plan B classifier when no LLM API Key is configured:
+    /// matches explicit group name mentions or common Chinese semantic keyword families.
+    func suggestGroupLocally(title: String, groups: [TodoGroup]) -> UUID? {
+        guard !groups.isEmpty else { return nil }
+        let normTitle = title.lowercased()
+
+        // 1. Direct group-name mention inside the todo text (e.g. "工作：发周报", "买菜清单")
+        for g in groups {
+            let gName = g.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if gName.count >= 2 && normTitle.contains(gName) {
+                return g.id
+            }
+        }
+
+        // 2. Lightweight semantic keyword families
+        let families: [(groupHints: [String], taskKeywords: [String])] = [
+            (["核心", "优先", "紧急", "重要", "p0", "top", "必须", "关键"],
+             ["紧急", "立刻", "马上", "上线", "发布", "报价", "老板", "客户", "bug", "ddl", "截止", "交付", "核心"]),
+            (["工作", "办公", "项目", "职场", "公司", "业务", "work"],
+             ["周报", "日报", "开会", "晨会", "例会", "会议", "排期", "需求", "评审", "方案", "邮件", "ppt", "合同", "代码", "接口", "发版", "汇报", "同步", "客户", "报销", "设计", "稿子", "稿件", "剪辑", "视频"]),
+            (["购物", "采购", "买", "清单", "shopping"],
+             ["买", "下单", "淘宝", "京东", "超市", "菜", "快递", "补货", "猫粮", "牛奶", "咖啡", "水果", "外卖"]),
+            (["生活", "日常", "个人", "家里", "家务", "琐事", "life"],
+             ["洗衣服", "打扫", "垃圾", "快递", "水电", "房租", "理发", "猫", "狗", "体检", "医院", "药", "做饭", "买菜", "缴费", "银行", "签证", "护照"]),
+            (["学习", "阅读", "成长", "课程", "study"],
+             ["看书", "阅读", "背单词", "英语", "课程", "笔记", "复习", "刷题", "论文", "学习", "教程"]),
+            (["运动", "健身", "健康", "锻炼", "sport"],
+             ["跑步", "健身", "瑜伽", "游泳", "拉伸", "散步", "打球", "足球", "羽毛球", "锻炼", "体重"])
+        ]
+
+        for family in families {
+            guard let targetGroup = groups.first(where: { g in
+                let gn = g.name.lowercased()
+                return family.groupHints.contains(where: { gn.contains($0) })
+            }) else { continue }
+
+            if family.taskKeywords.contains(where: { normTitle.contains($0) }) {
+                return targetGroup.id
+            }
+        }
+        return nil
     }
 
     func testConnection(settings: AppSettings) async throws -> String {
@@ -443,8 +594,11 @@ final class LLMPlannerService {
                 let sched = (obj["scheduledTime"] as? String)
                     ?? (obj["scheduled_time"] as? String)
                     ?? (obj["time"] as? String)
+                let grp = (obj["groupName"] as? String)
+                    ?? (obj["group_name"] as? String)
+                    ?? (obj["group"] as? String)
                 if !title.isEmpty {
-                    out.append(PlannedTodoDTO(title: title, timeHint: hint, scheduledTime: sched))
+                    out.append(PlannedTodoDTO(title: title, timeHint: hint, scheduledTime: sched, groupName: grp))
                 }
             }
         }
@@ -457,10 +611,12 @@ final class LLMPlannerService {
             guard !title.isEmpty else { return nil }
             let hint = item.timeHint?.trimmingCharacters(in: .whitespacesAndNewlines)
             let sched = item.scheduledTime?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let grp = item.groupName?.trimmingCharacters(in: .whitespacesAndNewlines)
             return PlannedTodoDTO(
                 title: title,
                 timeHint: (hint?.isEmpty == false) ? hint : nil,
-                scheduledTime: (sched?.isEmpty == false) ? sched : nil
+                scheduledTime: (sched?.isEmpty == false) ? sched : nil,
+                groupName: (grp?.isEmpty == false) ? grp : nil
             )
         }
     }

@@ -36,27 +36,52 @@ private enum PreviewRenderer {
 
         let store = TodoStore()
         store.isRenderingStaticPreview = true
+        let todayKey = DailyReceipt.dateKey(for: Date())
+        let compactToday = todayKey.replacingOccurrences(of: "-", with: "")
+        let priorityGroup = TodoGroup(name: "核心推进", dotColor: .red, isCollapsed: false)
+        store.settings.customGroups = [priorityGroup]
+        store.settings.isUngroupedCollapsed = false
         let lunchID = UUID()
         store.receipt = DailyReceipt(
-            dateString: "2026-11-22",
-            receiptNo: "NO.20261122",
+            dateString: todayKey,
+            receiptNo: "NO.\(compactToday)",
             items: [
+                TodoItem(id: lunchID, title: "给客户发最终报价单", timeHint: "14:00", scheduledMinutes: 14 * 60, isDone: false, source: .voice, colorTag: .red, groupID: priorityGroup.id),
+                TodoItem(
+                    title: "新版小票发布准备",
+                    timeHint: "17:00",
+                    scheduledMinutes: 17 * 60,
+                    isDone: false,
+                    source: .voice,
+                    colorTag: .blue,
+                    groupID: priorityGroup.id,
+                    subtasks: [
+                        TodoSubtask(title: "核对视觉走查清单", isDone: true),
+                        TodoSubtask(title: "录制新版功能演示", isDone: false)
+                    ]
+                ),
                 TodoItem(title: "晨会同步本周排期", timeHint: "09:30", scheduledMinutes: 9 * 60 + 30, isDone: true, source: .voice),
-                TodoItem(id: lunchID, title: "约朋友吃午饭", timeHint: "12:00", scheduledMinutes: 12 * 60, isDone: false, source: .voice),
-                TodoItem(title: "整理周报发给团队", timeHint: "15:30", scheduledMinutes: 15 * 60 + 30, isDone: false, source: .voice),
-                TodoItem(title: "下班去健身房跑 5 公里", isDone: false, source: .voice),
-                TodoItem(title: "买猫粮和冰美式咖啡", isDone: false, source: .voice)
+                TodoItem(title: "买猫粮和冰美式咖啡", isDone: false, source: .voice, colorTag: .green)
             ]
         )
-        store.currentMinutesOfDay = 12 * 60 + 25 // 12:25 so 12:00 shows +25m overdue!
-        store.activeReminderItemID = lunchID
+        store.currentMinutesOfDay = 12 * 60 + 25
+        store.activeReminderItemID = nil
         store.streakDays = 7
         store.settings.pushUrgeEnabled = true
         store.settings.closingCountdownEnabled = true
-        store.settings.closingMinutesOfDay = 18 * 60 + 30 // OPEN · 距打烊 6h5m
+        store.settings.closingMinutesOfDay = 18 * 60 + 30
 
         let url = URL(fileURLWithPath: dir, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+
+        // 0. Settings Window (Image-1 warm minimalist card preview!)
+        save(
+            view: ZStack {
+                Color(red: 0.86, green: 0.86, blue: 0.87)
+                SettingsView(store: store, onClose: {})
+            }.frame(width: 520, height: 650),
+            to: url.appendingPathComponent("preview_settings.png")
+        )
 
         // 1. Expanded receipt with bezel OPEN/closing lamp, overdue +25m, progress bar & UNPAID stamp
         store.isTodayTornOff = false
@@ -70,8 +95,54 @@ private enum PreviewRenderer {
             view: ZStack {
                 Color(red: 0.89, green: 0.89, blue: 0.90)
                 ReceiptCardView(store: store, speech: store.speechService)
-            }.frame(width: 420, height: 910),
+            }.frame(width: 420, height: 760),
             to: url.appendingPathComponent("preview_expanded.png")
+        )
+
+        // 1a. All-done expanded receipt showcasing 款 3 crimson circular overprint stamp + bezel mark!
+        let allDoneStore = TodoStore()
+        allDoneStore.isRenderingStaticPreview = true
+        allDoneStore.isExpanded = true
+        allDoneStore.paperReveal = 1.0
+        allDoneStore.streakDays = 7
+        allDoneStore.settings.pushUrgeEnabled = true
+        allDoneStore.receipt = DailyReceipt(
+            dateString: todayKey,
+            receiptNo: "NO.\(compactToday)",
+            items: [
+                TodoItem(title: "晨会同步本周排期", timeHint: "09:30", scheduledMinutes: 9 * 60 + 30, isDone: true, source: .voice),
+                TodoItem(title: "给客户发最终报价单", timeHint: "14:00", scheduledMinutes: 14 * 60, isDone: true, source: .voice, colorTag: .red),
+                TodoItem(title: "新版小票发布走查", timeHint: "17:00", scheduledMinutes: 17 * 60, isDone: true, source: .voice, colorTag: .blue),
+                TodoItem(title: "买猫粮和冰美式咖啡", isDone: true, source: .voice, colorTag: .green)
+            ]
+        )
+        save(
+            view: ZStack {
+                Color(red: 0.89, green: 0.89, blue: 0.90)
+                ReceiptCardView(store: allDoneStore, speech: allDoneStore.speechService)
+            }.frame(width: 420, height: 680),
+            to: url.appendingPathComponent("preview_all_done_stamp.png")
+        )
+
+        // 1a2. Long list (12 todos) verifying bounded desktop height + vertical scroll container
+        let longStore = TodoStore()
+        longStore.isRenderingStaticPreview = true
+        longStore.isExpanded = true
+        longStore.paperReveal = 1.0
+        longStore.streakDays = 7
+        longStore.receipt = DailyReceipt(
+            dateString: todayKey,
+            receiptNo: "NO.\(compactToday)",
+            items: (1...12).map { i in
+                TodoItem(title: "待办测试事项 #\(i)", timeHint: i <= 6 ? String(format: "%02d:00", 9 + i) : nil, isDone: i <= 3, source: .manual)
+            }
+        )
+        save(
+            view: ZStack {
+                Color(red: 0.89, green: 0.89, blue: 0.90)
+                ReceiptCardView(store: longStore, speech: longStore.speechService)
+            }.frame(width: 420, height: 700),
+            to: url.appendingPathComponent("preview_long_scroll.png")
         )
 
         // 1b. Focus Lock Mode (single-task giant countdown black thermal strip)

@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+enum ReceiptLayoutMetrics {
+    @MainActor
+    static func maxTodoListHeight(for screen: NSScreen? = nil) -> CGFloat {
+        let visibleHeight = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 860
+        // Keep visible receipt comfortably bounded on desktop; scroll smoothly once tasks exceed ~5–6 rows
+        if visibleHeight < 780 {
+            return max(172, visibleHeight - 540)
+        }
+        return 236
+    }
+}
+
 final class FloatingReceiptPanel: NSPanel {
     init(contentRect: NSRect) {
         super.init(
@@ -17,13 +29,28 @@ final class FloatingReceiptPanel: NSPanel {
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
-        self.isMovableByWindowBackground = true
+        // Lock hanging paper body completely stationary so dragging todos/groups NEVER drags the window!
+        // Window movement is handled explicitly by the top metallic bezel & DAILY RECEIPT header.
+        self.isMovableByWindowBackground = false
         self.hidesOnDeactivate = false
         self.animationBehavior = .none
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard let visible = (screen ?? self.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+            return frameRect
+        }
+        var r = frameRect
+        let margin: CGFloat = 8
+        // Always prevent the top metallic bezel from sliding behind the macOS menu bar
+        if r.maxY > visible.maxY - margin {
+            r.origin.y = visible.maxY - margin - r.height
+        }
+        return r
+    }
 }
 
 /// Borderless transparent floating panel that presents the torn-off shareable check-in poster directly on screen.
@@ -55,6 +82,35 @@ final class SharePosterPanel: NSPanel {
     }
 }
 
+/// Borderless warm minimalist floating card panel for the Image-1 style Settings window.
+final class SettingsCardPanel: NSPanel {
+    var onEscapeClose: (() -> Void)?
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        self.isFloatingPanel = false
+        self.level = .floating
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.isMovableByWindowBackground = true
+        self.hidesOnDeactivate = false
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscapeClose?()
+    }
+}
+
 @MainActor
 final class FloatingPanelController: NSObject, NSWindowDelegate {
     let panel: FloatingReceiptPanel
@@ -70,6 +126,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private let collapsedSize = CGSize(width: 266, height: 96)
     private let expandedWidth: CGFloat = 394
     private var isProgrammaticResize = false
+
+    // AppKit screen-space hover tracker (zero SwiftUI resize-bounce!)
+    private var hoverPollTimer: Timer?
+    private var localClickMonitor: Any?
+    private var hoverEnterTimestamp: TimeInterval?
+    private var hoverLeaveTimestamp: TimeInterval?
+    private var hoverExpandedAt: TimeInterval = 0
+    private var requireExitBeforeHoverExpand: Bool = false
 
     init(store: TodoStore) {
         self.store = store
@@ -94,6 +158,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         store.onAlwaysOnTopChange = { [weak self] alwaysOnTop in
             self?.panel.level = alwaysOnTop ? .floating : .normal
         }
+        store.onHoverPreferenceChange = { [weak self] enabled in
+            self?.configureHoverTracking(enabled: enabled)
+        }
+        store.onManualCollapse = { [weak self] in
+            self?.requireExitBeforeHoverExpand = true
+            self?.hoverEnterTimestamp = nil
+            self?.hoverLeaveTimestamp = nil
+        }
         store.onOpenSettings = { [weak self] in
             self?.showSettingsWindow()
         }
@@ -110,9 +182,164 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         restoreAnchorOrDefault()
         updatePanelSize(animated: false)
+        setupAppResignObservers()
+        setupScreenChangeObservers()
+        configureHoverTracking(enabled: store.settings.hoverAutoExpand)
+    }
+
+    // MARK: - Screen Layout Safety
+
+    private func setupScreenChangeObservers() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensurePanelOnVisibleScreen(animated: false)
+            }
+        }
+    }
+
+    private func ensurePanelOnVisibleScreen(animated: Bool) {
+        let current = panel.frame
+        let clamped = clampFrameToVisibleScreen(current)
+        if abs(clamped.origin.x - current.origin.x) > 0.5
+            || abs(clamped.origin.y - current.origin.y) > 0.5
+            || abs(clamped.size.height - current.size.height) > 0.5 {
+            setPanelFrame(clamped, animated: animated)
+            saveAnchor(from: clamped, isLeft: store.isAnchoredLeft)
+        }
+    }
+
+    // MARK: - Rock-Solid AppKit Screen-Space Hover Auto-Expand (H1 Pin-on-Click / H3 Pure Dock)
+
+    private func setupAppResignObservers() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.store.settings.hoverAutoExpand, self.store.isHoverPinned else { return }
+                // If user switched to another app and mouse isn't over receipt, gently release pin
+                let cushion = self.panel.frame.insetBy(dx: -28, dy: -28)
+                if !cushion.contains(NSEvent.mouseLocation) {
+                    self.store.unpinHoverExpanded()
+                }
+            }
+        }
+    }
+
+    private func configureHoverTracking(enabled: Bool) {
+        hoverPollTimer?.invalidate()
+        hoverPollTimer = nil
+        if let monitor = localClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localClickMonitor = nil
+        }
+        hoverEnterTimestamp = nil
+        hoverLeaveTimestamp = nil
+        requireExitBeforeHoverExpand = false
+
+        guard enabled else {
+            store.unpinHoverExpanded()
+            return
+        }
+
+        // Pin open when user clicks inside the expanded receipt (when H1 hoverPinOnClick is enabled)
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      event.window === self.panel,
+                      self.store.isExpanded,
+                      self.store.settings.hoverAutoExpand,
+                      self.store.settings.hoverPinOnClick else { return }
+                // Only pin clicks below the top bezel bar (so clicking the top bezel collapse bar doesn't pin!)
+                let clickYInPanel = event.locationInWindow.y
+                let bezelBottomY = self.panel.frame.height - (PrinterSlotMetrics.bezelHeight + 10)
+                if clickYInPanel < bezelBottomY {
+                    self.store.pinHoverExpanded()
+                }
+            }
+            return event
+        }
+
+        hoverPollTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateScreenSpaceHover()
+            }
+        }
+    }
+
+    private func hasVisibleAuxiliaryMenuOrWindow() -> Bool {
+        if let sw = settingsWindow, sw.isVisible { return true }
+        if let sh = shareWindow, sh.isVisible { return true }
+        return NSApp.windows.contains { win in
+            guard win.isVisible, win !== panel else { return false }
+            let cls = String(describing: type(of: win))
+            return cls.contains("Menu") || cls.contains("Popover") || win.level.rawValue > panel.level.rawValue
+        }
+    }
+
+    private func evaluateScreenSpaceHover() {
+        guard store.settings.hoverAutoExpand, panel.isVisible else { return }
+        let mouse = NSEvent.mouseLocation
+        let now = ProcessInfo.processInfo.systemUptime
+
+        if !store.isExpanded {
+            // Collapsed state: precise trigger area over metallic bezel + paper stub
+            let triggerRect = panel.frame.insetBy(dx: 6, dy: 4)
+            let insideTrigger = triggerRect.contains(mouse)
+
+            if !insideTrigger {
+                requireExitBeforeHoverExpand = false
+                hoverEnterTimestamp = nil
+                return
+            }
+
+            if requireExitBeforeHoverExpand || hasVisibleAuxiliaryMenuOrWindow() {
+                return
+            }
+
+            if let enteredAt = hoverEnterTimestamp {
+                // Anti-swipe dwell: must stay calmly over slot for 0.26s before expanding
+                if now - enteredAt >= 0.26 {
+                    hoverEnterTimestamp = nil
+                    hoverLeaveTimestamp = nil
+                    hoverExpandedAt = now
+                    store.expandFromSlot(silent: true)
+                }
+            } else {
+                hoverEnterTimestamp = now
+            }
+        } else {
+            // Expanded state: generous +28pt invisible safety cushion around entire panel!
+            let cushionRect = panel.frame.insetBy(dx: -28, dy: -28)
+            let insideCushion = cushionRect.contains(mouse)
+
+            if insideCushion
+                || store.isHoverPinned
+                || store.shouldPreventAutoCollapse
+                || hasVisibleAuxiliaryMenuOrWindow() {
+                hoverLeaveTimestamp = nil
+                return
+            }
+
+            // Respect 0.80s post-expand cooldown so it NEVER bounces back immediately after opening!
+            let effectiveStart = max(hoverLeaveTimestamp ?? now, hoverExpandedAt + 0.80)
+            if hoverLeaveTimestamp == nil {
+                hoverLeaveTimestamp = now
+            }
+            if now - effectiveStart >= 0.82 {
+                hoverLeaveTimestamp = nil
+                store.collapseToSlot(silent: true)
+            }
+        }
     }
 
     func show() {
+        ensurePanelOnVisibleScreen(animated: false)
         panel.orderFrontRegardless()
     }
 
@@ -120,6 +347,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         if panel.isVisible {
             panel.orderOut(nil)
         } else {
+            ensurePanelOnVisibleScreen(animated: false)
             panel.orderFrontRegardless()
         }
     }
@@ -198,51 +426,79 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             return CGSize(width: expandedWidth, height: 252)
         }
 
-        // Generous airy receipt layout + optional reminder strip + carry-over picker + comfortable input area
-        // + 72pt transparent bottom runway (click-through on macOS) so gentle pull-down & drift-away tear never clips!
-        let baseHeight: CGFloat = (store.isViewingActiveDay ? 476 : 436) + 72
+        // Sleeker inline ghost composer + optional reminder strip + carry-over picker + Image-2 groups + subtasks
+        // + 64pt transparent bottom runway (click-through on macOS) so gentle pull-down & drift-away tear never clips!
+        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleHeight = screen?.visibleFrame.height ?? 860
+        let maxListHeight = ReceiptLayoutMetrics.maxTodoListHeight(for: screen)
+        let baseHeight: CGFloat = (store.isViewingActiveDay ? 404 : 394) + 64
         let itemsCount = store.receipt.items.count
-        let listHeight: CGFloat = itemsCount == 0 ? 86 : min(CGFloat(itemsCount) * 44 + 22, 268)
+        let expandedSubtasks = store.receipt.items.reduce(0) { acc, item in
+            acc + (item.isSubtasksCollapsed ? 0 : item.subtasks.count)
+        }
+        let groupHeaderCount = store.hasActiveCustomGroups ? (store.settings.customGroups.count + (store.visibleUngroupedItems.isEmpty ? 0 : 1)) : 0
+        let visibleItemsInExpandedGroups: Int = {
+            if !store.hasActiveCustomGroups { return itemsCount }
+            var total = 0
+            for g in store.settings.customGroups where !g.isCollapsed {
+                total += max(1, store.items(inGroup: g.id).count)
+            }
+            if !store.settings.isUngroupedCollapsed {
+                total += store.visibleUngroupedItems.count
+            }
+            return total
+        }()
+        let rawListHeight: CGFloat = (itemsCount == 0 && !store.hasActiveCustomGroups)
+            ? 78
+            : CGFloat(visibleItemsInExpandedGroups) * 42 + CGFloat(expandedSubtasks) * 24 + CGFloat(groupHeaderCount) * 32 + 16
+        let listHeight: CGFloat = min(rawListHeight, maxListHeight)
         let reminderHeight: CGFloat = store.activeReminderItem == nil ? 0 : 114
         let rolloverHeight: CGFloat = {
             guard store.isViewingActiveDay, !store.carryOverCandidates.isEmpty else { return 0 }
             if store.isCarryOverPickerOpen {
-                return min(CGFloat(store.carryOverCandidates.count) * 26 + 76, 190)
+                return min(CGFloat(store.carryOverCandidates.count) * 26 + 76, 176)
             }
             return 48
         }()
-        let recordingHeight: CGFloat = (store.speechService.isRecording || store.isParsingVoice) ? 112 : 0
+        // In-place voice recording expands by at most ~24pt compared to idle ghost row!
+        let recordingHeight: CGFloat = (store.speechService.isRecording || store.isParsingVoice) ? 28 : 0
         let aiErrorHeight: CGFloat = store.aiErrorBanner == nil ? 0 : 122
-        let toastHeight: CGFloat = store.toastMessage == nil ? 0 : 40
+        let toastHeight: CGFloat = store.toastMessage == nil ? 0 : 38
+        // Circular overprint stamp overlays the bottom-right corner with zero extra vertical height!
         let pushFooterHeight: CGFloat = {
-            if store.receipt.isAllDone { return 48 }
             if store.settings.pushUrgeEnabled && store.isViewingActiveDay && !store.receipt.items.isEmpty {
                 return 22
             }
             return 0
         }()
 
+        // Keep desktop footprint bounded and always comfortably inside the visible screen height
+        let desktopCeiling = min(740, max(480, visibleHeight - 24))
         let totalHeight = min(
-            max(baseHeight + listHeight + reminderHeight + rolloverHeight + recordingHeight + aiErrorHeight + toastHeight + pushFooterHeight, 560),
-            960
+            max(baseHeight + listHeight + reminderHeight + rolloverHeight + recordingHeight + aiErrorHeight + toastHeight + pushFooterHeight, 488),
+            desktopCeiling
         )
         return CGSize(width: expandedWidth, height: totalHeight)
     }
 
     func windowDidMove(_ notification: Notification) {
         guard !isProgrammaticResize else { return }
-        let frame = panel.frame
+        let rawFrame = panel.frame
+        let clamped = clampFrameToVisibleScreen(rawFrame)
+        if abs(clamped.origin.y - rawFrame.origin.y) > 1.0 {
+            setPanelFrame(clamped, animated: false)
+        }
         let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
         let isLeft: Bool
         if let visible = screen?.visibleFrame {
-            isLeft = frame.midX < visible.midX
+            isLeft = clamped.midX < visible.midX
         } else {
             isLeft = false
         }
         if store.isAnchoredLeft != isLeft {
             store.isAnchoredLeft = isLeft
         }
-        saveAnchor(from: frame, isLeft: isLeft)
+        saveAnchor(from: clamped, isLeft: isLeft)
     }
 
     private func saveAnchor(from frame: NSRect, isLeft: Bool) {
@@ -263,14 +519,18 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             store.isAnchoredLeft = isLeft
 
             let originX = isLeft ? edgeX : (edgeX - size.width)
-            var frame = NSRect(
+            let rawFrame = NSRect(
                 x: originX,
                 y: topY - size.height,
                 width: size.width,
                 height: size.height
             )
-            frame = clampFrameToVisibleScreen(frame)
+            let frame = clampFrameToVisibleScreen(rawFrame)
             panel.setFrame(frame, display: false)
+            // Auto-heal any previously corrupted off-screen or above-menu-bar saved anchor
+            if abs(frame.origin.x - rawFrame.origin.x) > 1.0 || abs(frame.maxY - rawFrame.maxY) > 1.0 {
+                saveAnchor(from: frame, isLeft: isLeft)
+            }
         } else {
             store.isAnchoredLeft = false
             let frame = Self.defaultFrame(for: size)
@@ -279,21 +539,38 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func clampFrameToVisibleScreen(_ frame: NSRect) -> NSRect {
-        let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let matchingScreen = NSScreen.screens.first { $0.frame.intersects(frame) }
+        let screen = matchingScreen ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return frame }
         var clamped = frame
-        let margin: CGFloat = 8
+        let margin: CGFloat = 10
+
+        // 1. Cap height/width first so vertical clamping can NEVER push the top bezel above the menu bar
+        let maxAllowedHeight = max(200, visible.height - margin * 2)
+        if clamped.size.height > maxAllowedHeight {
+            let previousTop = clamped.maxY
+            clamped.size.height = maxAllowedHeight
+            clamped.origin.y = previousTop - clamped.size.height
+        }
+        let maxAllowedWidth = max(200, visible.width - margin * 2)
+        if clamped.size.width > maxAllowedWidth {
+            clamped.size.width = maxAllowedWidth
+        }
+
+        // 2. Horizontal bounds
         if clamped.maxX > visible.maxX - margin {
             clamped.origin.x = visible.maxX - margin - clamped.width
         }
         if clamped.minX < visible.minX + margin {
             clamped.origin.x = visible.minX + margin
         }
-        if clamped.maxY > visible.maxY - margin {
-            clamped.origin.y = visible.maxY - margin - clamped.height
-        }
+
+        // 3. Vertical bounds: check bottom FIRST, top LAST so top metallic bezel ALWAYS stays clickable below menu bar!
         if clamped.minY < visible.minY + margin {
             clamped.origin.y = visible.minY + margin
+        }
+        if clamped.maxY > visible.maxY - margin {
+            clamped.origin.y = visible.maxY - margin - clamped.height
         }
         return clamped
     }
@@ -301,15 +578,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private static func defaultFrame(for size: CGSize) -> NSRect {
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 18
+        let cappedHeight = min(size.height, max(200, visible.height - margin * 2))
         return NSRect(
             x: visible.maxX - size.width - margin,
-            y: visible.maxY - size.height - margin,
+            y: visible.maxY - cappedHeight - margin,
             width: size.width,
-            height: size.height
+            height: cappedHeight
         )
     }
 
-    // MARK: - Settings Window
+    // MARK: - Settings Window (Frameless Warm Minimalist Card inspired by Image 1)
 
     func showSettingsWindow() {
         if let existing = settingsWindow {
@@ -320,14 +598,27 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         let settingsView = SettingsView(store: store) { [weak self] in
             self?.settingsWindow?.close()
+            self?.settingsWindow = nil
         }
-        let hosting = NSHostingController(rootView: settingsView)
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "小票待办 · 设置"
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
-        window.center()
-        window.setFrameAutosaveName("ReceiptTodoSettingsWindow")
+        let hosting = NSHostingView(rootView: settingsView)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let size = CGSize(width: 492, height: 654)
+        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = NSRect(
+            x: visible.midX - size.width / 2,
+            y: visible.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+
+        let window = SettingsCardPanel(contentRect: frame)
+        window.contentView = hosting
+        window.onEscapeClose = { [weak self] in
+            self?.settingsWindow?.close()
+            self?.settingsWindow = nil
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.settingsWindow = window

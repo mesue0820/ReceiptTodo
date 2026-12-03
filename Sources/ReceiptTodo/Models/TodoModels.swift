@@ -1,11 +1,103 @@
 import AppKit
 import Carbon
 import Foundation
+import SwiftUI
 
 enum TodoSource: String, Codable {
     case voice
     case manual
     case rollover
+}
+
+enum TodoColorTag: String, Codable, CaseIterable, Identifiable {
+    case none
+    case red
+    case amber
+    case blue
+    case green
+    case purple
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "无色"
+        case .red: return "珊瑚红"
+        case .amber: return "奶油黄"
+        case .blue: return "雾霾蓝"
+        case .green: return "薄荷绿"
+        case .purple: return "淡芋紫"
+        }
+    }
+
+    /// Soft highlighter whole-row background fill on off-white thermal paper
+    var fillColor: Color {
+        switch self {
+        case .none: return .clear
+        case .red: return Color(red: 0.992, green: 0.902, blue: 0.894)
+        case .amber: return Color(red: 0.996, green: 0.953, blue: 0.800)
+        case .blue: return Color(red: 0.894, green: 0.937, blue: 0.984)
+        case .green: return Color(red: 0.890, green: 0.957, blue: 0.918)
+        case .purple: return Color(red: 0.937, green: 0.910, blue: 0.984)
+        }
+    }
+
+    /// Crisp saturated swatch / group-header dot color
+    var dotColor: Color {
+        switch self {
+        case .none: return Color(red: 0.74, green: 0.74, blue: 0.76)
+        case .red: return Color(red: 0.85, green: 0.22, blue: 0.16)
+        case .amber: return Color(red: 0.85, green: 0.61, blue: 0.03)
+        case .blue: return Color(red: 0.23, green: 0.51, blue: 0.96)
+        case .green: return Color(red: 0.13, green: 0.72, blue: 0.39)
+        case .purple: return Color(red: 0.54, green: 0.36, blue: 0.96)
+        }
+    }
+
+    static var selectableColors: [TodoColorTag] {
+        [.red, .amber, .blue, .green, .purple]
+    }
+}
+
+struct TodoSubtask: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String
+    var isDone: Bool = false
+
+    init(id: UUID = UUID(), title: String, isDone: Bool = false) {
+        self.id = id
+        self.title = title
+        self.isDone = isDone
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decode(String.self, forKey: .title)
+        isDone = try c.decodeIfPresent(Bool.self, forKey: .isDone) ?? false
+    }
+}
+
+struct TodoGroup: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var dotColor: TodoColorTag = .red
+    var isCollapsed: Bool = false
+
+    init(id: UUID = UUID(), name: String, dotColor: TodoColorTag = .red, isCollapsed: Bool = false) {
+        self.id = id
+        self.name = name
+        self.dotColor = dotColor
+        self.isCollapsed = isCollapsed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        dotColor = try c.decodeIfPresent(TodoColorTag.self, forKey: .dotColor) ?? .red
+        isCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+    }
 }
 
 struct TodoItem: Identifiable, Codable, Equatable {
@@ -21,6 +113,13 @@ struct TodoItem: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
     var doneAt: Date?
     var source: TodoSource = .manual
+    /// Whole-row pastel highlighter color block
+    var colorTag: TodoColorTag = .none
+    /// Optional custom group assignment (nil = 未分组)
+    var groupID: UUID? = nil
+    /// Optional nested sub-todos under this parent todo
+    var subtasks: [TodoSubtask] = []
+    var isSubtasksCollapsed: Bool = false
 
     var displayTimeLabel: String? {
         if let mins = scheduledMinutes {
@@ -30,6 +129,10 @@ struct TodoItem: Identifiable, Codable, Equatable {
             return hint
         }
         return nil
+    }
+
+    var completedSubtaskCount: Int {
+        subtasks.filter(\.isDone).count
     }
 
     static func formatMinutes(_ minutes: Int) -> String {
@@ -47,7 +150,11 @@ struct TodoItem: Identifiable, Codable, Equatable {
         isDone: Bool = false,
         createdAt: Date = Date(),
         doneAt: Date? = nil,
-        source: TodoSource = .manual
+        source: TodoSource = .manual,
+        colorTag: TodoColorTag = .none,
+        groupID: UUID? = nil,
+        subtasks: [TodoSubtask] = [],
+        isSubtasksCollapsed: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -59,6 +166,10 @@ struct TodoItem: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.doneAt = doneAt
         self.source = source
+        self.colorTag = colorTag
+        self.groupID = groupID
+        self.subtasks = subtasks
+        self.isSubtasksCollapsed = isSubtasksCollapsed
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +184,10 @@ struct TodoItem: Identifiable, Codable, Equatable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         doneAt = try c.decodeIfPresent(Date.self, forKey: .doneAt)
         source = try c.decodeIfPresent(TodoSource.self, forKey: .source) ?? .manual
+        colorTag = try c.decodeIfPresent(TodoColorTag.self, forKey: .colorTag) ?? .none
+        groupID = try c.decodeIfPresent(UUID.self, forKey: .groupID)
+        subtasks = try c.decodeIfPresent([TodoSubtask].self, forKey: .subtasks) ?? []
+        isSubtasksCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isSubtasksCollapsed) ?? false
     }
 }
 
@@ -80,10 +195,32 @@ struct DailyReceipt: Codable, Equatable {
     var dateString: String
     var receiptNo: String
     var items: [TodoItem]
+    /// Optional creator-selected override for this specific day's completion stamp (`nil` = daily blind-box).
+    var customStampID: String? = nil
 
     var totalCount: Int { items.count }
     var doneCount: Int { items.filter(\.isDone).count }
     var isAllDone: Bool { !items.isEmpty && doneCount == totalCount }
+
+    init(
+        dateString: String,
+        receiptNo: String,
+        items: [TodoItem],
+        customStampID: String? = nil
+    ) {
+        self.dateString = dateString
+        self.receiptNo = receiptNo
+        self.items = items
+        self.customStampID = customStampID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dateString = try c.decode(String.self, forKey: .dateString)
+        receiptNo = try c.decode(String.self, forKey: .receiptNo)
+        items = try c.decode([TodoItem].self, forKey: .items)
+        customStampID = try c.decodeIfPresent(String.self, forKey: .customStampID)
+    }
 
     static func empty(for date: Date = Date()) -> DailyReceipt {
         let dateStr = Self.dateKey(for: date)
@@ -378,6 +515,32 @@ struct GlobalHotkeyConfig: Codable, Equatable {
     }
 }
 
+enum RowHoverAction: String, Codable, CaseIterable, Identifiable {
+    case focus = "focus"
+    case color = "color"
+    case subtask = "subtask"
+
+    var id: String { rawValue }
+
+    var menuTitle: String {
+        switch self {
+        case .focus: return "专注倒计时"
+        case .color: return "整块标色"
+        case .subtask: return "添加小待办"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .focus: return "timer"
+        case .color: return "paintpalette"
+        case .subtask: return "text.badge.plus"
+        }
+    }
+
+    static let defaultPinned: [RowHoverAction] = [.focus, .color]
+}
+
 struct AppSettings: Codable, Equatable {
     static let defaultDoubaoWSURL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     static let defaultDoubaoResourceID = "volc.seedasr.sauc.duration"
@@ -401,11 +564,25 @@ struct AppSettings: Codable, Equatable {
     var globalHotkeyEnabled: Bool = true
     var globalHotkey: GlobalHotkeyConfig = .defaultOptionSpace
     var preferOnDeviceSpeech: Bool = false
+    var hoverAutoExpand: Bool = false
+    /// When true (H1), clicking inside the hover-expanded receipt pins it open until collapsed or switched away;
+    /// when false (H3), it always auto-collapses smoothly after the pointer leaves the safety cushion.
+    var hoverPinOnClick: Bool = true
 
     // Push / Accountability preferences (UNPAID stamp, progress bar, overdue nudge, closing-time lamp)
     var pushUrgeEnabled: Bool = true
     var closingCountdownEnabled: Bool = true
     var closingMinutesOfDay: Int = 21 * 60 // Default 21:00
+
+    // Custom collapsible groups (Image-2 style: empty by default for a clean flat receipt)
+    var customGroups: [TodoGroup] = []
+    var isUngroupedCollapsed: Bool = false
+
+    /// Hidden creator-only stamp box unlock (always false by default for external users; toggled via 5-tap secret gesture)
+    var makerStudioUnlocked: Bool = false
+
+    /// User-selected quick actions shown directly beside the ··· button when hovering a todo row (toggled right inside ··· menu!)
+    var pinnedRowActions: [RowHoverAction] = RowHoverAction.defaultPinned
 
     var hasAPIKey: Bool {
         !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -444,9 +621,15 @@ struct AppSettings: Codable, Equatable {
         globalHotkeyEnabled: Bool = true,
         globalHotkey: GlobalHotkeyConfig = .defaultOptionSpace,
         preferOnDeviceSpeech: Bool = false,
+        hoverAutoExpand: Bool = false,
+        hoverPinOnClick: Bool = true,
         pushUrgeEnabled: Bool = true,
         closingCountdownEnabled: Bool = true,
-        closingMinutesOfDay: Int = 21 * 60
+        closingMinutesOfDay: Int = 21 * 60,
+        customGroups: [TodoGroup] = [],
+        isUngroupedCollapsed: Bool = false,
+        makerStudioUnlocked: Bool = false,
+        pinnedRowActions: [RowHoverAction] = RowHoverAction.defaultPinned
     ) {
         self.speechEngine = speechEngine
         self.doubaoAPIKey = doubaoAPIKey
@@ -462,9 +645,15 @@ struct AppSettings: Codable, Equatable {
         self.globalHotkeyEnabled = globalHotkeyEnabled
         self.globalHotkey = globalHotkey
         self.preferOnDeviceSpeech = preferOnDeviceSpeech
+        self.hoverAutoExpand = hoverAutoExpand
+        self.hoverPinOnClick = hoverPinOnClick
         self.pushUrgeEnabled = pushUrgeEnabled
         self.closingCountdownEnabled = closingCountdownEnabled
         self.closingMinutesOfDay = closingMinutesOfDay
+        self.customGroups = customGroups
+        self.isUngroupedCollapsed = isUngroupedCollapsed
+        self.makerStudioUnlocked = makerStudioUnlocked
+        self.pinnedRowActions = pinnedRowActions
     }
 
     init(from decoder: Decoder) throws {
@@ -483,8 +672,18 @@ struct AppSettings: Codable, Equatable {
         globalHotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalHotkeyEnabled) ?? true
         globalHotkey = try c.decodeIfPresent(GlobalHotkeyConfig.self, forKey: .globalHotkey) ?? .defaultOptionSpace
         preferOnDeviceSpeech = try c.decodeIfPresent(Bool.self, forKey: .preferOnDeviceSpeech) ?? false
+        hoverAutoExpand = try c.decodeIfPresent(Bool.self, forKey: .hoverAutoExpand) ?? false
+        hoverPinOnClick = try c.decodeIfPresent(Bool.self, forKey: .hoverPinOnClick) ?? true
         pushUrgeEnabled = try c.decodeIfPresent(Bool.self, forKey: .pushUrgeEnabled) ?? true
         closingCountdownEnabled = try c.decodeIfPresent(Bool.self, forKey: .closingCountdownEnabled) ?? true
         closingMinutesOfDay = try c.decodeIfPresent(Int.self, forKey: .closingMinutesOfDay) ?? (21 * 60)
+        customGroups = try c.decodeIfPresent([TodoGroup].self, forKey: .customGroups) ?? []
+        isUngroupedCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isUngroupedCollapsed) ?? false
+        makerStudioUnlocked = try c.decodeIfPresent(Bool.self, forKey: .makerStudioUnlocked) ?? false
+        if let rawActions = try c.decodeIfPresent([String].self, forKey: .pinnedRowActions) {
+            pinnedRowActions = rawActions.compactMap(RowHoverAction.init(rawValue:))
+        } else {
+            pinnedRowActions = RowHoverAction.defaultPinned
+        }
     }
 }

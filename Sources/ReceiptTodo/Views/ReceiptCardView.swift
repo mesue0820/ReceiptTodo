@@ -58,6 +58,33 @@ struct RootWidgetView: View {
                     store.undoTearOffToday()
                 }
             }
+            if store.settings.makerStudioUnlocked {
+                Menu("今日核销印章") {
+                    Button {
+                        store.setCustomStampForCurrentReceipt(nil)
+                    } label: {
+                        HStack {
+                            Text("盲盒随机（默认 80% / 20%）")
+                            if store.receipt.customStampID == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Divider()
+                    ForEach(MakerStampVariant.allCases) { variant in
+                        Button {
+                            store.setCustomStampForCurrentReceipt(variant.rawValue)
+                        } label: {
+                            HStack {
+                                Text(variant.menuTitle)
+                                if store.receipt.customStampID == variant.rawValue {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Divider()
             Button("设置语音引擎与 API Key...") {
                 store.openSettings()
@@ -80,6 +107,42 @@ private struct PaperHeightKey: PreferenceKey {
     }
 }
 
+private enum DragSlotKind: Equatable {
+    case item(UUID, groupID: UUID?)
+    case groupHeader(UUID?)
+}
+
+private struct DragSlotFrame: Equatable {
+    let kind: DragSlotKind
+    let frame: CGRect
+}
+
+private struct DragSlotFramesKey: PreferenceKey {
+    static var defaultValue: [DragSlotFrame] = []
+    static func reduce(value: inout [DragSlotFrame], nextValue: () -> [DragSlotFrame]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private struct DropTargetState: Equatable {
+    let targetID: UUID?
+    let insertAfter: Bool
+    let targetGroupID: UUID?
+}
+
+private enum ComposerGroupSelection: Equatable {
+    case auto
+    case group(UUID)
+    case other
+}
+
+private struct GroupSectionFramesKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 struct ReceiptCardView: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var speech: SpeechService
@@ -91,6 +154,48 @@ struct ReceiptCardView: View {
     @State private var isHoveringBezel: Bool = false
     @State private var isHoveringTearHandle: Bool = false
     @State private var isActivelyDraggingTear: Bool = false
+
+    // Inline custom group creation / rename
+    @State private var isCreatingGroup: Bool = false
+    @State private var newGroupName: String = ""
+    @State private var newGroupColor: TodoColorTag = .red
+    @State private var renamingGroupID: UUID?
+    @State private var renamingGroupDraft: String = ""
+
+    // Subtask inline addition / editing
+    @State private var addingSubtaskForItemID: UUID?
+    @State private var newSubtaskDraft: String = ""
+
+    // Smooth pointer drag-and-drop state (zero window-drag conflict!)
+    @State private var draggingItemID: UUID?
+    @State private var dragOffsetY: CGFloat = 0
+    @State private var dragSlotFrames: [DragSlotFrame] = []
+    @State private var dropTarget: DropTargetState?
+
+    // Whole-group priority drag-and-drop state
+    @State private var draggingGroupID: UUID?
+    @State private var groupDragOffsetY: CGFloat = 0
+    @State private var groupSectionFrames: [UUID: CGRect] = [:]
+    @State private var groupDropTargetIndex: Int?
+    @State private var hoveringGroupHeaderID: UUID?
+
+    // Composer group target (AI auto-classify when API Key set, or local Plan B / manual selection)
+    @State private var composerGroupSelection: ComposerGroupSelection = .auto
+
+    // Hover lock so auto-collapse never fires while typing or editing
+    @FocusState private var isComposerFocused: Bool
+    @FocusState private var isNewGroupFieldFocused: Bool
+
+    private var hasActiveInlineInteraction: Bool {
+        isComposerFocused
+            || isNewGroupFieldFocused
+            || editingItemID != nil
+            || isCreatingGroup
+            || renamingGroupID != nil
+            || addingSubtaskForItemID != nil
+            || draggingItemID != nil
+            || draggingGroupID != nil
+    }
 
     private let bezelWidth = PrinterSlotMetrics.expandedBezelWidth
     private let slotWidth = PrinterSlotMetrics.expandedSlotWidth
@@ -133,8 +238,19 @@ struct ReceiptCardView: View {
     var body: some View {
         ZStack(alignment: .top) {
             // LAYER 1 (Back): Complete brushed-silver printer bezel + center black slot + lower lip
-            PrinterSlotBackLayer(bezelWidth: bezelWidth, slotWidth: slotWidth)
-                .zIndex(1)
+            PrinterSlotBackLayer(
+                bezelWidth: bezelWidth,
+                slotWidth: slotWidth,
+                isStaticPreview: store.isRenderingStaticPreview,
+                onTapBezel: {
+                    if store.focusedItem != nil {
+                        store.exitFocusMode()
+                    } else {
+                        store.collapseToSlot()
+                    }
+                }
+            )
+            .zIndex(1)
 
             // LAYER 2 (Middle): Paper Viewport anchored at EXACT center of the dark slit
             ZStack(alignment: .top) {
@@ -171,7 +287,7 @@ struct ReceiptCardView: View {
                     perspective: 0.45
                 )
                 .animation(.spring(response: 0.34, dampingFraction: 0.64), value: store.isPrinting)
-                .padding(.bottom, (store.isShowingPostTearStub || store.focusedItem != nil) ? 16 : 76)
+                .padding(.bottom, (store.isShowingPostTearStub || store.focusedItem != nil) ? 16 : 64)
                 .zIndex(2)
 
                 SlotContactShadow()
@@ -199,8 +315,9 @@ struct ReceiptCardView: View {
                 isHoveringBezel: isHoveringBezel,
                 isClosedForDay: store.isTodayTornOff,
                 isFocusing: store.focusedItem != nil,
+                isStaticPreview: store.isRenderingStaticPreview,
                 lampStyle: store.bezelLampStyle,
-                statusLabel: nil,
+                statusLabel: store.isHoverPinned ? "PINNED" : nil,
                 onToggleExpand: {
                     if store.focusedItem != nil {
                         store.exitFocusMode()
@@ -219,6 +336,9 @@ struct ReceiptCardView: View {
         .padding(.horizontal, 10)
         .padding(.top, 8)
         .padding(.bottom, 6)
+        .onChange(of: hasActiveInlineInteraction) { _, active in
+            store.isUserInteracting = active
+        }
     }
 
     // MARK: - Physical Hanging Thermal Paper Strip (Airy Editorial Receipt Layout + Serrated Hem)
@@ -245,7 +365,7 @@ struct ReceiptCardView: View {
 
             // Clean structured receipt metadata block
             metadataSection
-                .padding(.bottom, 14)
+                .padding(.bottom, 12)
 
             // Editorial column header: ITEM / TIME framed by crisp thin rules
             columnHeaderSection
@@ -256,16 +376,24 @@ struct ReceiptCardView: View {
                     .padding(.vertical, 8)
             }
 
-            // Breathable todo items list
-            todoListSection
-                .padding(.vertical, 4)
+            // Inline new-group creator bar (appears smoothly only when user clicks "+ 分组" or menu item)
+            if isCreatingGroup && store.isViewingActiveDay {
+                inlineGroupCreatorBar
+                    .padding(.top, 4)
+                    .padding(.bottom, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
-            // Live voice recording or AI parsing status tray
-            if speech.isRecording {
-                recordingTray
-                    .padding(.top, 12)
-            } else if store.isParsingVoice {
-                parsingTray
+            // Breathable todo items list (flat or Image-2 custom groups, draggable & colorable)
+            todoListSection
+                .padding(.top, 2)
+
+            // Seamless inline ghost input + compact mic (Scheme 1A: in-place voice recording & parsing!)
+            if store.isViewingActiveDay {
+                inlineComposerAndVoiceRow
+                    .padding(.top, store.receipt.items.isEmpty ? 4 : 6)
+            } else {
+                archiveReturnSection
                     .padding(.top, 12)
             }
 
@@ -276,23 +404,14 @@ struct ReceiptCardView: View {
 
             if let toast = store.toastMessage {
                 toastBanner(toast)
-                    .padding(.top, 10)
-            }
-
-            // Active day (Today or Tomorrow): spacious input & voice bar; Archive: share card + restore + return
-            if store.isViewingActiveDay {
-                composerSection
-                    .padding(.top, 14)
-            } else {
-                archiveReturnSection
-                    .padding(.top, 14)
+                    .padding(.top, 8)
             }
 
             DashedDivider()
-                .padding(.top, 16)
+                .padding(.top, 14)
                 .padding(.bottom, 12)
 
-            // Airy footer with totals, barcode + serial digits, and breathing room above sawtooth hem
+            // Airy footer with totals, barcode + condensed ··· frosted menu
             let showBottomTearCue = store.isViewingToday && !store.isTodayTornOff && !store.receipt.items.isEmpty
             footerSection
                 .padding(.bottom, (showBottomTearCue || store.isViewingTomorrow) ? 10 : 22)
@@ -308,19 +427,27 @@ struct ReceiptCardView: View {
         }
         .padding(.horizontal, 24) // Wide editorial margins for real receipt breathing room!
         .frame(width: paperWidth)
-        .background(
-            ThermalPaperSurface()
-                .clipShape(
-                    DoubleSerratedReceiptShape(
-                        topPinch: 1.6,
-                        toothWidth: 13.5,
-                        toothHeight: 6.5,
-                        topToothHeight: 4.8,
-                        topTearProgress: store.tearProgress
-                    )
+        .background(ThermalPaperSurface())
+        .overlay(alignment: .bottomTrailing) {
+            if store.receipt.isAllDone {
+                let showBottomTearCue = store.isViewingToday && !store.isTodayTornOff && !store.receipt.items.isEmpty
+                CircularMakerStampView(
+                    diameter: 118,
+                    seed: store.receipt.dateString,
+                    overrideID: store.receipt.customStampID
                 )
-                .shadow(color: Color.black.opacity(0.28), radius: 13, x: 0, y: 8)
-                .shadow(color: Color.black.opacity(0.14), radius: 2.5, x: 0, y: 2)
+                .padding(.trailing, 10)
+                .padding(.bottom, showBottomTearCue ? 26 : 10)
+            }
+        }
+        .clipShape(
+            DoubleSerratedReceiptShape(
+                topPinch: 1.6,
+                toothWidth: 13.5,
+                toothHeight: 6.5,
+                topToothHeight: 4.8,
+                topTearProgress: store.tearProgress
+            )
         )
         .overlay(
             DoubleSerratedReceiptShape(
@@ -332,6 +459,8 @@ struct ReceiptCardView: View {
             )
             .stroke(Color.black.opacity(0.08), lineWidth: 0.6)
         )
+        .shadow(color: Color.black.opacity(0.28), radius: 13, x: 0, y: 8)
+        .shadow(color: Color.black.opacity(0.14), radius: 2.5, x: 0, y: 2)
         .overlay(alignment: .top) {
             if store.tearPullDistance > 2 && store.tearProgress < 0.99 {
                 PerforationSeamLine(
@@ -729,6 +858,11 @@ struct ReceiptCardView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             }
         }
+        .overlay {
+            if !store.isRenderingStaticPreview {
+                WindowDragOnlyView()
+            }
+        }
     }
 
     private var tomorrowFooterNote: some View {
@@ -826,6 +960,19 @@ struct ReceiptCardView: View {
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .tracking(1.0)
                         .foregroundColor(ReceiptTheme.inkMuted)
+                } else {
+                    Button {
+                        beginCreateGroup()
+                    } label: {
+                        Text("+ 分组")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(ReceiptTheme.inkMuted.opacity(0.85))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("新建自定义分组")
                 }
             }
         }
@@ -857,14 +1004,14 @@ struct ReceiptCardView: View {
         }
     }
 
-    // MARK: - Minimalist Carry-Over Card (Cross-Weekend + Selective Picker)
+    // MARK: - Minimalist Carry-Over Card (Version 1 Refined: Low-Stress Single-Line Dashed Stub)
 
     private var carryOverSection: some View {
         let shortSource = (store.carryOverSourceDate ?? "").suffix(5).replacingOccurrences(of: "-", with: ".")
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text("结余 \(store.carryOverCandidates.count) 项")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(ReceiptTheme.ink)
                     .fixedSize()
                 if !shortSource.isEmpty {
@@ -876,13 +1023,20 @@ struct ReceiptCardView: View {
                 Spacer(minLength: 4)
 
                 if !store.isCarryOverPickerOpen {
-                    Button("[全部顺延]") {
+                    Button {
                         store.rolloverAllCarryOver()
+                    } label: {
+                        Text("顺延")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(ReceiptTheme.ink)
+                            .cornerRadius(4)
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(ReceiptTheme.ink)
                     .fixedSize()
+                    .help("将全部结余待办顺延到今天")
 
                     Button("挑选") {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -890,7 +1044,7 @@ struct ReceiptCardView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(ReceiptTheme.inkSecondary)
                     .fixedSize()
                 }
@@ -899,25 +1053,29 @@ struct ReceiptCardView: View {
                     store.dismissCarryOver()
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(ReceiptTheme.inkMuted)
                 .fixedSize()
             }
 
             if store.isCarryOverPickerOpen {
-                VStack(alignment: .leading, spacing: 5) {
+                DashedDivider()
+                    .opacity(0.35)
+
+                VStack(alignment: .leading, spacing: 5.5) {
                     ForEach(store.carryOverCandidates) { item in
                         let checked = store.selectedCarryOverIDs.contains(item.id)
                         Button {
                             store.toggleCarryOverSelection(item.id)
                         } label: {
                             HStack(spacing: 6) {
-                                Text(checked ? "[×]" : "[ ]")
+                                Text(checked ? "[✓]" : "[ ]")
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                     .foregroundColor(checked ? ReceiptTheme.ink : ReceiptTheme.inkMuted)
                                 Text(item.title)
                                     .font(.system(size: 12))
                                     .foregroundColor(checked ? ReceiptTheme.ink : ReceiptTheme.inkMuted)
+                                    .strikethrough(!checked, color: ReceiptTheme.inkMuted.opacity(0.6))
                                     .lineLimit(1)
                                 Spacer()
                             }
@@ -926,9 +1084,9 @@ struct ReceiptCardView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.top, 2)
+                .padding(.top, 1)
 
-                HStack {
+                HStack(spacing: 10) {
                     Spacer()
                     Button("收起") {
                         withAnimation(.easeOut(duration: 0.18)) {
@@ -953,13 +1111,14 @@ struct ReceiptCardView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.035))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(Color.black.opacity(0.026))
         .overlay(
-            RoundedRectangle(cornerRadius: 4)
-                .stroke(ReceiptTheme.dashLine.opacity(0.6), style: StrokeStyle(lineWidth: 0.9, dash: [3, 2.5]))
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(ReceiptTheme.dashLine.opacity(0.48), style: StrokeStyle(lineWidth: 0.9, dash: [3.2, 2.6]))
         )
+        .cornerRadius(7)
     }
 
     private var archiveReturnSection: some View {
@@ -1024,41 +1183,155 @@ struct ReceiptCardView: View {
         }
     }
 
-    // MARK: - Todo List (Generous Spacing + Delicate Dashed Hairlines)
+    // MARK: - Inline Custom Group Creator (Quick & Discreet)
+
+    private var inlineGroupCreatorBar: some View {
+        HStack(spacing: 6) {
+            // Color dot cycler / selector
+            Menu {
+                ForEach(TodoColorTag.selectableColors) { tag in
+                    Button {
+                        newGroupColor = tag
+                    } label: {
+                        HStack {
+                            Text(tag.displayName)
+                            if newGroupColor == tag {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Circle()
+                    .fill(newGroupColor.dotColor)
+                    .frame(width: 9, height: 9)
+                    .padding(4)
+                    .background(Color.black.opacity(0.05))
+                    .clipShape(Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 18)
+            .help("切换分组圆点颜色")
+
+            TextField("输入分组名称（如 优先 / 工作）...", text: $newGroupName)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(ReceiptTheme.ink)
+                .focused($isNewGroupFieldFocused)
+                .onSubmit {
+                    commitNewGroup()
+                }
+                .onExitCommand {
+                    cancelCreateGroup()
+                }
+
+            Button {
+                commitNewGroup()
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 20, height: 20)
+                    .background(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ReceiptTheme.inkMuted.opacity(0.4) : ReceiptTheme.ink)
+                    .cornerRadius(4)
+            }
+            .buttonStyle(.plain)
+            .disabled(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button {
+                cancelCreateGroup()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(ReceiptTheme.inkMuted)
+                    .frame(width: 18, height: 20)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.035))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.black.opacity(0.10), lineWidth: 0.8)
+        )
+        .cornerRadius(6)
+    }
+
+    // MARK: - Todo List (Flat or Image-2 Custom Groups + Free Drag Reordering)
+
+    private var visibleVisualRowUnits: CGFloat {
+        let visibleItems: [TodoItem]
+        let groupHeaders: Int
+        if store.hasActiveCustomGroups {
+            var collected: [TodoItem] = []
+            for g in store.settings.customGroups where !g.isCollapsed {
+                collected.append(contentsOf: store.items(inGroup: g.id))
+            }
+            if !store.settings.isUngroupedCollapsed {
+                collected.append(contentsOf: store.visibleUngroupedItems)
+            }
+            visibleItems = collected
+            groupHeaders = store.settings.customGroups.count + (store.visibleUngroupedItems.isEmpty ? 0 : 1)
+        } else {
+            visibleItems = store.receipt.items
+            groupHeaders = 0
+        }
+
+        let itemUnits = visibleItems.reduce(CGFloat(0)) { acc, item in
+            let wrapBonus: CGFloat = item.title.count > 16 ? 0.45 : 0.0
+            let subUnits: CGFloat = item.isSubtasksCollapsed ? 0 : CGFloat(item.subtasks.count) * 0.62
+            return acc + 1.0 + wrapBonus + subUnits
+        }
+        return itemUnits + CGFloat(groupHeaders) * 0.78
+    }
+
+    private var shouldScrollTodoList: Bool {
+        let maxHeight = ReceiptLayoutMetrics.maxTodoListHeight()
+        let maxVisibleRows = max(4.2, maxHeight / 42.0)
+        if store.isRenderingStaticPreview && visibleVisualRowUnits <= maxVisibleRows + 1.0 {
+            return false
+        }
+        return visibleVisualRowUnits > maxVisibleRows
+    }
 
     private var todoListSection: some View {
-        Group {
-            if store.receipt.items.isEmpty {
-                VStack(spacing: 7) {
+        let maxScrollHeight = ReceiptLayoutMetrics.maxTodoListHeight()
+        return Group {
+            if store.receipt.items.isEmpty && !store.hasActiveCustomGroups {
+                VStack(spacing: 6) {
                     Text("* NO ITEMS YET *")
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                         .tracking(1.0)
                         .foregroundColor(ReceiptTheme.inkSecondary)
-                    Text("在下方输入新待办，或点「语音输入」直接说")
+                    Text("在下方直接输入，或点行尾 🎤 语音添加")
                         .font(.system(size: 11.5))
                         .foregroundColor(ReceiptTheme.inkMuted)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 26)
-            } else if store.receipt.items.count <= 6 {
+                .padding(.vertical, 22)
+            } else if !shouldScrollTodoList {
                 todoRowsStack
+            } else if store.isRenderingStaticPreview {
+                todoRowsStack
+                    .padding(.vertical, 2)
+                    .frame(height: maxScrollHeight, alignment: .top)
+                    .clipped()
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
                         todoRowsStack
+                            .padding(.vertical, 2)
+                            .padding(.trailing, 4)
                     }
-                    .frame(height: 260)
+                    .frame(height: maxScrollHeight)
                     .onChange(of: store.receipt.items.count) { oldCount, newCount in
                         if newCount > oldCount, let targetID = store.newlyAddedIDs.first ?? store.receipt.items.last?.id {
                             withAnimation(.easeOut(duration: 0.25)) {
                                 proxy.scrollTo(targetID, anchor: .center)
                             }
-                        }
-                    }
-                    .onAppear {
-                        if let lastID = store.receipt.items.last?.id {
-                            proxy.scrollTo(lastID, anchor: .bottom)
                         }
                     }
                 }
@@ -1067,12 +1340,319 @@ struct ReceiptCardView: View {
     }
 
     private var todoRowsStack: some View {
-        let timed = store.timedItems
-        let untimed = store.untimedItems
+        VStack(alignment: .leading, spacing: 2) {
+            if store.hasActiveCustomGroups {
+                // Image-2 Style Custom Groups: ● 组名 0/1 ────────── › (supports whole-group priority drag!)
+                ForEach(Array(store.settings.customGroups.enumerated()), id: \.element.id) { gIdx, group in
+                    let groupItems = store.items(inGroup: group.id)
+                    let isDraggingThisGroup = draggingGroupID == group.id
+                    let showGroupDropBefore = draggingGroupID != nil && !isDraggingThisGroup && groupDropTargetIndex == gIdx
 
-        return VStack(alignment: .leading, spacing: 0) {
-            // Upper Zone: Timed schedule sorted chronologically with dotted leaders ("………… 12:00")
-            ForEach(Array(timed.enumerated()), id: \.element.id) { idx, item in
+                    VStack(alignment: .leading, spacing: 0) {
+                        if showGroupDropBefore {
+                            DropInsertionLine()
+                                .padding(.vertical, 2)
+                        }
+
+                        groupSectionView(
+                            groupID: group.id,
+                            groupIndex: gIdx,
+                            totalCustomGroups: store.settings.customGroups.count,
+                            name: group.name,
+                            dotColor: group.dotColor.dotColor,
+                            items: groupItems,
+                            isCollapsed: group.isCollapsed,
+                            isCustomGroup: true,
+                            isDraggingThisGroup: isDraggingThisGroup,
+                            onToggleCollapse: { store.toggleGroupCollapsed(group.id) }
+                        )
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: GroupSectionFramesKey.self,
+                                    value: [group.id: geo.frame(in: .named("todoDragSpace"))]
+                                )
+                            }
+                        )
+                        .scaleEffect(isDraggingThisGroup ? 1.016 : 1.0)
+                        .rotationEffect(.degrees(isDraggingThisGroup ? -0.65 : 0))
+                        .offset(y: isDraggingThisGroup ? groupDragOffsetY : 0)
+                        .shadow(
+                            color: isDraggingThisGroup ? Color.black.opacity(0.14) : .clear,
+                            radius: isDraggingThisGroup ? 9 : 0,
+                            x: 0,
+                            y: isDraggingThisGroup ? 5 : 0
+                        )
+                        .zIndex(isDraggingThisGroup ? 25 : 0)
+                        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isDraggingThisGroup)
+                    }
+                }
+
+                if draggingGroupID != nil && groupDropTargetIndex == store.settings.customGroups.count {
+                    DropInsertionLine()
+                        .padding(.vertical, 2)
+                }
+
+                // "其他" section (gentler than "未分组", always stays peacefully at the bottom)
+                let ungrouped = store.visibleUngroupedItems
+                if !ungrouped.isEmpty || draggingItemID != nil {
+                    groupSectionView(
+                        groupID: nil,
+                        groupIndex: nil,
+                        totalCustomGroups: store.settings.customGroups.count,
+                        name: "其他",
+                        dotColor: TodoColorTag.none.dotColor,
+                        items: ungrouped,
+                        isCollapsed: store.settings.isUngroupedCollapsed,
+                        isCustomGroup: false,
+                        isDraggingThisGroup: false,
+                        onToggleCollapse: { store.toggleUngroupedCollapsed() }
+                    )
+                }
+            } else {
+                // Pure Flat Mode (zero group chrome; free drag ordering across all items!)
+                todoItemsList(store.receipt.items, groupID: nil)
+            }
+        }
+        .coordinateSpace(name: "todoDragSpace")
+        .onPreferenceChange(DragSlotFramesKey.self) { frames in
+            dragSlotFrames = frames
+        }
+        .onPreferenceChange(GroupSectionFramesKey.self) { frames in
+            groupSectionFrames = frames
+        }
+    }
+
+    @ViewBuilder
+    private func groupSectionView(
+        groupID: UUID?,
+        groupIndex: Int?,
+        totalCustomGroups: Int,
+        name: String,
+        dotColor: Color,
+        items: [TodoItem],
+        isCollapsed: Bool,
+        isCustomGroup: Bool,
+        isDraggingThisGroup: Bool,
+        onToggleCollapse: @escaping () -> Void
+    ) -> some View {
+        let doneCount = items.filter(\.isDone).count
+        let isDropIntoHeader = dropTarget != nil && dropTarget?.targetID == nil && dropTarget?.targetGroupID == groupID
+        let isHoveringThisHeader = isCustomGroup && groupID != nil && hoveringGroupHeaderID == groupID
+
+        VStack(alignment: .leading, spacing: 2) {
+            if let groupID, renamingGroupID == groupID {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                    TextField("分组名...", text: $renamingGroupDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(ReceiptTheme.ink)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(ReceiptTheme.ink.opacity(0.28), lineWidth: 0.8))
+                        .cornerRadius(4)
+                        .onSubmit {
+                            if let g = store.settings.customGroups.first(where: { $0.id == groupID }) {
+                                store.updateCustomGroup(groupID, name: renamingGroupDraft, dotColor: g.dotColor)
+                            }
+                            renamingGroupID = nil
+                        }
+                        .onExitCommand {
+                            renamingGroupID = nil
+                        }
+                    Button {
+                        if let g = store.settings.customGroups.first(where: { $0.id == groupID }) {
+                            store.updateCustomGroup(groupID, name: renamingGroupDraft, dotColor: g.dotColor)
+                        }
+                        renamingGroupID = nil
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 18, height: 18)
+                            .background(ReceiptTheme.ink)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        renamingGroupID = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 4)
+            } else {
+                // Exact Image-2 Header: [⋮⋮] ● 组名 0/1 ──────────────── ›
+                HStack(spacing: 5.5) {
+                    if isCustomGroup && !store.isRenderingStaticPreview && totalCustomGroups > 1 {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(ReceiptTheme.inkMuted)
+                            .frame(width: 8)
+                            .opacity((isHoveringThisHeader || isDraggingThisGroup) ? 0.58 : 0.0)
+                            .animation(.easeOut(duration: 0.14), value: isHoveringThisHeader)
+                    }
+
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+
+                    Text(name)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Color(red: 0.21, green: 0.21, blue: 0.22))
+                        .lineLimit(1)
+
+                    Text("\(doneCount)/\(items.count)")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(ReceiptTheme.inkMuted)
+                        .fixedSize()
+
+                    Rectangle()
+                        .fill(isDropIntoHeader ? ReceiptTheme.ink.opacity(0.55) : Color.black.opacity(0.09))
+                        .frame(height: isDropIntoHeader ? 1.5 : 1.0)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 2)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(ReceiptTheme.inkMuted)
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                        .animation(.spring(response: 0.24, dampingFraction: 0.80), value: isCollapsed)
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isDraggingThisGroup ? Color.white.opacity(0.95) : (isHoveringThisHeader ? Color.black.opacity(0.025) : Color.clear))
+                )
+                .contentShape(Rectangle())
+                .overlay {
+                    if isCustomGroup, let groupID, !store.isRenderingStaticPreview, totalCustomGroups > 1 {
+                        RowDragMouseCaptureView(
+                            onSingleClick: onToggleCollapse,
+                            onDoubleClick: {
+                                NSApp.activate(ignoringOtherApps: true)
+                                renamingGroupID = groupID
+                                renamingGroupDraft = name
+                            },
+                            onDragStart: {
+                                draggingGroupID = groupID
+                                groupDragOffsetY = 0
+                                groupDropTargetIndex = groupIndex
+                            },
+                            onDragChanged: { dy in
+                                groupDragOffsetY = dy
+                                updateGroupDropTarget(for: groupID, offsetY: dy)
+                            },
+                            onDragEnded: {
+                                handleGroupDragEnded(groupID: groupID)
+                            }
+                        )
+                    } else {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onToggleCollapse()
+                            }
+                    }
+                }
+                .onHover { hovering in
+                    if isCustomGroup, let groupID {
+                        hoveringGroupHeaderID = hovering ? groupID : (hoveringGroupHeaderID == groupID ? nil : hoveringGroupHeaderID)
+                    }
+                }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: DragSlotFramesKey.self,
+                            value: [DragSlotFrame(kind: .groupHeader(groupID), frame: geo.frame(in: .named("todoDragSpace")))]
+                        )
+                    }
+                )
+                .contextMenu {
+                    if isCustomGroup, let groupID {
+                        if let gIdx = groupIndex, totalCustomGroups > 1 {
+                            if gIdx > 0 {
+                                Button {
+                                    store.moveCustomGroupToTop(groupID)
+                                } label: {
+                                    Label("移到最前（最高优先）", systemImage: "arrow.up.to.line")
+                                }
+                                Button {
+                                    store.moveCustomGroupByOffset(groupID, delta: -1)
+                                } label: {
+                                    Label("上移一位", systemImage: "arrow.up")
+                                }
+                            }
+                            if gIdx < totalCustomGroups - 1 {
+                                Button {
+                                    store.moveCustomGroupByOffset(groupID, delta: 1)
+                                } label: {
+                                    Label("下移一位", systemImage: "arrow.down")
+                                }
+                            }
+                            Divider()
+                        }
+                        Button("重命名分组") {
+                            NSApp.activate(ignoringOtherApps: true)
+                            renamingGroupID = groupID
+                            renamingGroupDraft = name
+                        }
+                        Menu("更换圆点颜色") {
+                            ForEach(TodoColorTag.selectableColors) { tag in
+                                Button(tag.displayName) {
+                                    store.updateCustomGroup(groupID, name: name, dotColor: tag)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("删除分组（保留待办）", role: .destructive) {
+                            store.deleteCustomGroup(groupID)
+                        }
+                    }
+                }
+            }
+
+            if isDropIntoHeader {
+                DropInsertionLine()
+                    .padding(.vertical, 1)
+            }
+
+            if !isCollapsed {
+                if items.isEmpty {
+                    Text("可拖动待办到此分组")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(ReceiptTheme.inkMuted.opacity(0.65))
+                        .padding(.leading, 16)
+                        .padding(.vertical, 4)
+                } else {
+                    todoItemsList(items, groupID: groupID)
+                }
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private func todoItemsList(_ items: [TodoItem], groupID: UUID?) -> some View {
+        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+            let isBeingDragged = draggingItemID == item.id
+            let showDropBefore = dropTarget?.targetID == item.id && dropTarget?.insertAfter == false && !isBeingDragged
+            let showDropAfter = dropTarget?.targetID == item.id && dropTarget?.insertAfter == true && !isBeingDragged
+
+            VStack(alignment: .leading, spacing: 0) {
+                if showDropBefore {
+                    DropInsertionLine()
+                        .padding(.vertical, 2)
+                }
+
                 TodoRowView(
                     item: item,
                     isDue: store.isItemDue(item),
@@ -1080,11 +1660,21 @@ struct ReceiptCardView: View {
                     emphasizeCarryOver: store.settings.pushUrgeEnabled,
                     isViewingToday: store.isViewingActiveDay,
                     isHighlighted: store.newlyAddedIDs.contains(item.id),
+                    isJustColored: store.recentlyColoredID == item.id,
+                    isJustDropped: store.recentlyDroppedID == item.id,
+                    isDragging: isBeingDragged,
+                    isAnyRowDragging: draggingItemID != nil || draggingGroupID != nil,
+                    isStaticPreview: store.isRenderingStaticPreview,
+                    customGroups: store.settings.customGroups,
+                    pinnedRowActions: store.settings.pinnedRowActions,
                     isEditing: editingItemID == item.id,
                     editingDraft: $editingDraft,
+                    isAddingSubtask: addingSubtaskForItemID == item.id,
+                    newSubtaskDraft: $newSubtaskDraft,
                     onToggle: { store.toggleItem(item.id) },
                     onFocus: { store.startFocusing(on: item) },
                     onBeginEdit: {
+                        NSApp.activate(ignoringOtherApps: true)
                         editingItemID = item.id
                         if let t = item.displayTimeLabel {
                             editingDraft = "\(t) \(item.title)"
@@ -1099,148 +1689,248 @@ struct ReceiptCardView: View {
                     onCancelEdit: {
                         editingItemID = nil
                     },
+                    onSetColor: { color in
+                        store.setItemColor(item.id, color: color)
+                    },
+                    onAssignGroup: { gid in
+                        store.assignItem(item.id, toGroup: gid)
+                    },
+                    onTogglePinnedAction: { action in
+                        store.togglePinnedRowAction(action)
+                    },
+                    onCreateGroup: {
+                        beginCreateGroup()
+                    },
+                    onToggleSubtasksCollapsed: {
+                        store.toggleSubtasksCollapsed(for: item.id)
+                    },
+                    onBeginAddSubtask: {
+                        NSApp.activate(ignoringOtherApps: true)
+                        addingSubtaskForItemID = item.id
+                        newSubtaskDraft = ""
+                    },
+                    onCommitAddSubtask: {
+                        let text = newSubtaskDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            store.addSubtask(to: item.id, title: text)
+                            newSubtaskDraft = ""
+                        } else {
+                            addingSubtaskForItemID = nil
+                        }
+                    },
+                    onCancelAddSubtask: {
+                        addingSubtaskForItemID = nil
+                        newSubtaskDraft = ""
+                    },
+                    onToggleSubtask: { subID in
+                        store.toggleSubtask(itemID: item.id, subtaskID: subID)
+                    },
+                    onUpdateSubtask: { subID, title in
+                        store.updateSubtask(itemID: item.id, subtaskID: subID, title: title)
+                    },
+                    onDeleteSubtask: { subID in
+                        store.deleteSubtask(itemID: item.id, subtaskID: subID)
+                    },
                     onClearTime: { store.clearItemSchedule(item.id) },
                     onBringToToday: { store.copyArchiveItemToToday(item) },
-                    onDelete: { store.deleteItem(item.id) }
+                    onDelete: { store.deleteItem(item.id) },
+                    onDragStart: {
+                        handleRowDragStart(itemID: item.id)
+                    },
+                    onDragChanged: { dy in
+                        handleRowDragChanged(itemID: item.id, deltaY: dy)
+                    },
+                    onDragEnded: {
+                        handleRowDragEnded(itemID: item.id)
+                    }
                 )
                 .id(item.id)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: DragSlotFramesKey.self,
+                            value: [DragSlotFrame(kind: .item(item.id, groupID: groupID), frame: geo.frame(in: .named("todoDragSpace")))]
+                        )
+                    }
+                )
+                .offset(y: isBeingDragged ? dragOffsetY : 0)
+                .scaleEffect(isBeingDragged ? 1.028 : 1.0)
+                .rotationEffect(.degrees(isBeingDragged ? -1.0 : 0.0))
+                .shadow(
+                    color: isBeingDragged ? Color.black.opacity(0.18) : Color.clear,
+                    radius: isBeingDragged ? 12 : 0,
+                    x: 0,
+                    y: isBeingDragged ? 6 : 0
+                )
+                .zIndex(isBeingDragged ? 100 : 1)
+                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isBeingDragged)
 
-                if idx < timed.count - 1 {
+                if showDropAfter {
+                    DropInsertionLine()
+                        .padding(.vertical, 2)
+                }
+
+                if idx < items.count - 1 {
                     DashedDivider()
-                        .opacity(0.24)
+                        .opacity(0.20)
                         .padding(.vertical, 1)
                 }
             }
+        }
+    }
 
-            // Clean dashed hairline separating timed schedule from untimed tasks
-            if !timed.isEmpty && !untimed.isEmpty {
+    // MARK: - Seamless Inline Ghost Input + Compact Mic (Scheme 1A: In-Place Voice Recording!)
+
+    private var inlineComposerAndVoiceRow: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !store.receipt.items.isEmpty {
                 DashedDivider()
-                    .opacity(0.65)
-                    .padding(.vertical, 8)
+                    .opacity(0.24)
+                    .padding(.bottom, 5)
             }
 
-            // Lower Zone: Untimed todos
-            ForEach(Array(untimed.enumerated()), id: \.element.id) { idx, item in
-                TodoRowView(
-                    item: item,
-                    isDue: false,
-                    overdueLabel: nil,
-                    emphasizeCarryOver: store.settings.pushUrgeEnabled,
-                    isViewingToday: store.isViewingActiveDay,
-                    isHighlighted: store.newlyAddedIDs.contains(item.id),
-                    isEditing: editingItemID == item.id,
-                    editingDraft: $editingDraft,
-                    onToggle: { store.toggleItem(item.id) },
-                    onFocus: { store.startFocusing(on: item) },
-                    onBeginEdit: {
-                        editingItemID = item.id
-                        editingDraft = item.title
-                    },
-                    onCommitEdit: {
-                        store.updateItemTitle(item.id, newTitle: editingDraft)
-                        editingItemID = nil
-                    },
-                    onCancelEdit: {
-                        editingItemID = nil
-                    },
-                    onClearTime: { store.clearItemSchedule(item.id) },
-                    onBringToToday: { store.copyArchiveItemToToday(item) },
-                    onDelete: { store.deleteItem(item.id) }
+            if speech.isRecording {
+                // In-place sleek voice recording transformation (no giant red box!)
+                HStack(alignment: .center, spacing: 7) {
+                    Circle()
+                        .fill(ReceiptTheme.stampRed)
+                        .frame(width: 6.5, height: 6.5)
+
+                    Text(speech.liveTranscript.isEmpty
+                         ? (store.settings.speechEngine == .doubao ? "豆包语音聆听中..." : "正在聆听今日安排...")
+                         : speech.liveTranscript)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(speech.liveTranscript.isEmpty ? ReceiptTheme.stampRed.opacity(0.85) : ReceiptTheme.ink)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // Compact live audio wave
+                    HStack(alignment: .center, spacing: 2) {
+                        ForEach(Array(speech.audioLevels.prefix(5).enumerated()), id: \.offset) { _, lvl in
+                            Capsule()
+                                .fill(ReceiptTheme.stampRed.opacity(0.85))
+                                .frame(width: 2.0, height: max(3, lvl * 13))
+                        }
+                    }
+                    .frame(height: 14)
+                    .animation(.easeOut(duration: 0.08), value: speech.audioLevels)
+
+                    Button {
+                        Task { await store.finishVoiceAndOrganize() }
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 21, height: 21)
+                            .background(ReceiptTheme.ink)
+                            .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("停止录音并整理打印")
+
+                    Button {
+                        store.cancelVoiceRecording()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkSecondary)
+                            .frame(width: 20, height: 21)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("取消录音")
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 7)
+                .background(ReceiptTheme.stampRed.opacity(0.065))
+                .cornerRadius(6)
+                .transition(.opacity)
+            } else if store.isParsingVoice {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                    Text(store.settings.hasAPIKey ? "AI 整理排版中，即将出纸..." : "正在整理，即将出纸...")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(ReceiptTheme.inkSecondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.035))
+                .cornerRadius(6)
+                .transition(.opacity)
+            } else {
+                // Idle ghost todo row: blends seamlessly with items above!
+                let canSubmit = !newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(alignment: .center, spacing: 6) {
+                    if store.hasActiveCustomGroups && !store.isRenderingStaticPreview {
+                        composerGroupPickerPill
+                    } else {
+                        Text("+")
+                            .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(isComposerFocused || canSubmit ? ReceiptTheme.ink : ReceiptTheme.inkMuted.opacity(0.65))
+                            .frame(width: 22, alignment: .center)
+                    }
+
+                    if store.isRenderingStaticPreview {
+                        Text(store.isViewingTomorrow ? "提前记一条明日待办，回车添加..." : "记一条新待办，回车添加...")
+                            .font(.system(size: 13))
+                            .foregroundColor(ReceiptTheme.inkMuted.opacity(0.70))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(1)
+                    } else {
+                        TextField(
+                            store.isViewingTomorrow ? "提前记一条明日待办，回车添加..." : "记一条新待办，回车添加...",
+                            text: $newTaskTitle
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundColor(ReceiptTheme.ink)
+                        .focused($isComposerFocused)
+                        .onSubmit {
+                            submitManualTask()
+                        }
+                    }
+
+                    if canSubmit {
+                        Button {
+                            submitManualTask()
+                        } label: {
+                            Text("↩")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(ReceiptTheme.ink)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("添加待办 (Enter)")
+                    }
+
+                    Button {
+                        store.toggleVoiceRecording()
+                    } label: {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(Color.black.opacity(0.04))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isParsingVoice || store.isPrinting)
+                    .help(store.isViewingTomorrow ? "语音输入明日待办" : "点击语音输入今日待办")
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isComposerFocused ? Color.black.opacity(0.03) : Color.clear)
                 )
-                .id(item.id)
-
-                if idx < untimed.count - 1 {
-                    DashedDivider()
-                        .opacity(0.24)
-                        .padding(.vertical, 1)
-                }
             }
         }
-    }
-
-    // MARK: - Voice Recording & Parsing Trays
-
-    private var recordingTray: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(ReceiptTheme.stampRed)
-                    .frame(width: 7, height: 7)
-                Text(store.settings.speechEngine == .doubao ? "豆包语音聆听中..." : "正在聆听今日安排...")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(ReceiptTheme.stampRed)
-                Spacer()
-                HStack(alignment: .center, spacing: 2.2) {
-                    ForEach(Array(speech.audioLevels.enumerated()), id: \.offset) { _, lvl in
-                        Capsule()
-                            .fill(ReceiptTheme.stampRed.opacity(0.85))
-                            .frame(width: 2.4, height: max(3, lvl * 16))
-                    }
-                }
-                .frame(height: 16)
-                .animation(.easeOut(duration: 0.08), value: speech.audioLevels)
-            }
-
-            Text(speech.liveTranscript.isEmpty ? "请说出今天要做的事，说完点「整理并打印」..." : speech.liveTranscript)
-                .font(.system(size: 12.5))
-                .foregroundColor(speech.liveTranscript.isEmpty ? ReceiptTheme.inkMuted : ReceiptTheme.ink)
-                .lineLimit(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8) {
-                Button("取消") {
-                    store.cancelVoiceRecording()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(ReceiptTheme.inkSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.88))
-                .cornerRadius(5)
-
-                Spacer()
-
-                Button {
-                    Task { await store.finishVoiceAndOrganize() }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "printer.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("整理并出纸打印")
-                            .font(.system(size: 11.5, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(ReceiptTheme.ink)
-                    .cornerRadius(5)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(11)
-        .background(ReceiptTheme.stampRed.opacity(0.06))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(ReceiptTheme.stampRed.opacity(0.30), lineWidth: 1)
-        )
-        .cornerRadius(6)
-    }
-
-    private var parsingTray: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.8)
-            Text(store.settings.hasAPIKey ? "AI 排版中，即将出纸..." : "正在整理，即将出纸...")
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundColor(ReceiptTheme.inkSecondary)
-            Spacer()
-        }
-        .padding(10)
-        .background(ReceiptTheme.paperSubtle)
-        .cornerRadius(6)
     }
 
     private func aiErrorCard(_ message: String) -> some View {
@@ -1318,84 +2008,11 @@ struct ReceiptCardView: View {
             .cornerRadius(5)
     }
 
-    // MARK: - Spacious, Comfortable Input & Voice Composer
-
-    private var composerSection: some View {
-        let canSubmit = !newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(spacing: 8) {
-            // Full-width generous text input box (static "+" icon — zero @FocusState flicker!)
-            HStack(spacing: 7) {
-                Text("+")
-                    .font(.system(size: 14, weight: .bold, design: .monospaced))
-                    .foregroundColor(ReceiptTheme.inkMuted)
-
-                if store.isRenderingStaticPreview {
-                    Text(store.isViewingTomorrow ? "提前记一条明日待办，按回车添加..." : "输入一条新待办，按回车添加...")
-                        .font(.system(size: 13.5))
-                        .foregroundColor(ReceiptTheme.inkMuted.opacity(0.72))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(1)
-                } else {
-                    TextField(store.isViewingTomorrow ? "提前记一条明日待办，按回车添加..." : "输入一条新待办，按回车添加...", text: $newTaskTitle)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5))
-                        .foregroundColor(ReceiptTheme.ink)
-                        .onSubmit {
-                            submitManualTask()
-                        }
-                }
-
-                Button {
-                    submitManualTask()
-                } label: {
-                    Text("添加")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(canSubmit ? .white : ReceiptTheme.inkMuted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(canSubmit ? ReceiptTheme.ink : ReceiptTheme.paperSubtle)
-                        .cornerRadius(4)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSubmit)
-                .help("添加待办并出纸")
-            }
-            .padding(.horizontal, 11)
-            .frame(height: 38)
-            .background(Color.white.opacity(0.78))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(Color.black.opacity(0.16), lineWidth: 1.0)
-            )
-            .cornerRadius(6)
-
-            // Prominent comfortable Voice button bar
-            Button {
-                store.toggleVoiceRecording()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: speech.isRecording ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 11.5, weight: .bold))
-                    Text(speech.isRecording ? "停止录音并整理打印" : (store.isViewingTomorrow ? "语音输入明日待办" : "语音输入今日待办"))
-                        .font(.system(size: 12, weight: .bold))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 34)
-                .background(speech.isRecording ? ReceiptTheme.stampRed : ReceiptTheme.ink)
-                .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.isParsingVoice || store.isPrinting)
-            .help(speech.isRecording ? "停止录音并打印待办" : "点击语音输入今日计划")
-        }
-    }
-
-    // MARK: - Editorial Airy Footer (Inspired by Word Count Receipt's Side-by-Side Barcode Layout)
+    // MARK: - Editorial Airy Footer (Condensed Bottom-Right Frosted ··· Menu)
 
     private var footerSection: some View {
         VStack(spacing: 12) {
-            // Totals row + optional retro thermal progress bar & UNPAID/PAID closure stamp
+            // Totals row + optional retro thermal progress bar & PAID closure stamp
             VStack(spacing: 7) {
                 HStack {
                     Text("TOTAL")
@@ -1404,7 +2021,7 @@ struct ReceiptCardView: View {
                     Spacer()
                     Text("\(store.receipt.doneCount) / \(store.receipt.totalCount) DONE")
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(store.receipt.isAllDone ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
+                        .foregroundColor(store.receipt.isAllDone ? ReceiptTheme.ink : ReceiptTheme.inkSecondary)
                 }
 
                 if store.settings.pushUrgeEnabled && store.isViewingActiveDay && !store.receipt.items.isEmpty {
@@ -1412,12 +2029,7 @@ struct ReceiptCardView: View {
                 }
             }
 
-            if store.receipt.isAllDone {
-                StampBadgeView()
-                    .padding(.vertical, 2)
-            }
-
-            // Side-by-side Barcode + Editorial Footer Info (generous breathing room, zero wrapping!)
+            // Side-by-side Barcode + Condensed ··· Frosted Menu & Editorial Tagline
             HStack(alignment: .bottom, spacing: 10) {
                 VStack(spacing: 3) {
                     DecorativeBarcodeView(
@@ -1437,58 +2049,92 @@ struct ReceiptCardView: View {
                 Spacer(minLength: 4)
 
                 VStack(alignment: .trailing, spacing: 6) {
-                    HStack(spacing: 9) {
-                        if store.isViewingActiveDay && store.receipt.items.contains(where: { !$0.isDone }) {
-                            Button {
-                                Task { await store.reorganizePendingWithAI() }
-                            } label: {
-                                HStack(spacing: 2) {
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                    Text("整理")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                .fixedSize()
-                                .foregroundColor(store.settings.hasAPIKey ? ReceiptTheme.ink : ReceiptTheme.accentWarm)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.isParsingVoice || store.isPrinting)
-                            .help("AI 一键整理当前待办（去水话、纠错、拆分、去重）")
-                        }
-
-                        if store.receipt.doneCount > 0 {
-                            Button {
-                                store.copyCompletedToClipboard()
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundColor(ReceiptTheme.inkSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("复制已完成事项（日报/周报）")
-                        }
-
-                        if !store.receipt.items.isEmpty {
-                            Button {
-                                store.replayPrintAnimation()
-                            } label: {
-                                Image(systemName: "printer")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundColor(ReceiptTheme.inkSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("重新演示出纸打印效果")
-                        }
-
-                        if store.isViewingActiveDay && store.receipt.doneCount > 0 {
-                            Button("清理") {
-                                store.clearCompleted()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .medium))
-                            .fixedSize()
+                    // Single discreet ··· frosted macOS native Menu (zero clutter!)
+                    if store.isRenderingStaticPreview {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(ReceiptTheme.inkSecondary)
+                            .frame(width: 28, height: 22)
+                            .background(Color.black.opacity(0.04))
+                            .cornerRadius(6)
+                    } else {
+                        Menu {
+                            if store.isViewingActiveDay && store.receipt.items.contains(where: { !$0.isDone }) {
+                                Button {
+                                    Task { await store.reorganizePendingWithAI() }
+                                } label: {
+                                    Label("AI 一键整理待办", systemImage: "sparkles")
+                                }
+                                .disabled(store.isParsingVoice || store.isPrinting)
+                            }
+
+                            if store.isViewingActiveDay {
+                                Button {
+                                    beginCreateGroup()
+                                } label: {
+                                    Label("新建自定义分组...", systemImage: "circle.grid.2x1")
+                                }
+                            }
+
+                            if store.receipt.items.count > 1 {
+                                Button {
+                                    store.sortItemsByTime()
+                                } label: {
+                                    Label("按时间重新排序", systemImage: "clock.arrow.circlepath")
+                                }
+                            }
+
+                            if store.receipt.doneCount > 0 {
+                                Button {
+                                    store.copyCompletedToClipboard()
+                                } label: {
+                                    Label("复制已完成 (\(store.receipt.doneCount))", systemImage: "doc.on.doc")
+                                }
+                            }
+
+                            if !store.receipt.items.isEmpty {
+                                Button {
+                                    store.openShareCardForCurrentReceipt()
+                                } label: {
+                                    Label("生成打卡分享图...", systemImage: "square.and.arrow.up")
+                                }
+
+                                Button {
+                                    store.replayPrintAnimation()
+                                } label: {
+                                    Label("重播吐纸打印动效", systemImage: "printer")
+                                }
+                            }
+
+                            if store.isViewingActiveDay && store.receipt.doneCount > 0 {
+                                Divider()
+                                Button(role: .destructive) {
+                                    store.clearCompleted()
+                                } label: {
+                                    Label("清理已完成事项", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                if store.isParsingVoice {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(ReceiptTheme.inkSecondary)
+                                }
+                            }
+                            .frame(width: 28, height: 22)
+                            .background(Color.black.opacity(0.04))
+                            .cornerRadius(6)
+                            .contentShape(Rectangle())
                         }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("更多功能（整理 / 分组 / 排序 / 复制 / 分享 / 清理）")
                     }
 
                     Text("HAVE A GOOD DAY")
@@ -1502,10 +2148,257 @@ struct ReceiptCardView: View {
         }
     }
 
+    // MARK: - Actions & Drag Helpers
+
+    private func beginCreateGroup() {
+        NSApp.activate(ignoringOtherApps: true)
+        let palette = TodoColorTag.selectableColors
+        newGroupColor = palette[store.settings.customGroups.count % palette.count]
+        newGroupName = ""
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+            isCreatingGroup = true
+        }
+        DispatchQueue.main.async {
+            isNewGroupFieldFocused = true
+        }
+    }
+
+    private func commitNewGroup() {
+        let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.addCustomGroup(name: trimmed, dotColor: newGroupColor)
+        withAnimation(.easeOut(duration: 0.18)) {
+            isCreatingGroup = false
+            newGroupName = ""
+        }
+    }
+
+    private func cancelCreateGroup() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            isCreatingGroup = false
+            newGroupName = ""
+        }
+    }
+
+    private func handleRowDragStart(itemID: UUID) {
+        draggingItemID = itemID
+        dragOffsetY = 0
+        dropTarget = nil
+    }
+
+    private func handleRowDragChanged(itemID: UUID, deltaY: CGFloat) {
+        dragOffsetY = deltaY
+        guard let sourceFrame = dragSlotFrames.first(where: {
+            if case .item(let id, _) = $0.kind { return id == itemID }
+            return false
+        })?.frame else { return }
+
+        let pointerY = sourceFrame.midY + deltaY
+        let sortedSlots = dragSlotFrames.sorted { $0.frame.minY < $1.frame.minY }
+
+        // Find the closest slot that the dragged row's center is hovering over
+        var bestTarget: DropTargetState?
+        for slot in sortedSlots {
+            switch slot.kind {
+            case .groupHeader(let gid):
+                if pointerY >= slot.frame.minY - 6 && pointerY <= slot.frame.maxY + 4 {
+                    bestTarget = DropTargetState(targetID: nil, insertAfter: false, targetGroupID: gid)
+                }
+            case .item(let tid, let gid):
+                if tid == itemID { continue }
+                if pointerY >= slot.frame.minY - 4 && pointerY <= slot.frame.maxY + 4 {
+                    bestTarget = DropTargetState(
+                        targetID: tid,
+                        insertAfter: pointerY > slot.frame.midY,
+                        targetGroupID: gid
+                    )
+                }
+            }
+        }
+
+        // Handle dragging above the very first slot or below the very last slot
+        if bestTarget == nil, let first = sortedSlots.first, pointerY < first.frame.minY {
+            switch first.kind {
+            case .item(let tid, let gid) where tid != itemID:
+                bestTarget = DropTargetState(targetID: tid, insertAfter: false, targetGroupID: gid)
+            case .groupHeader(let gid):
+                bestTarget = DropTargetState(targetID: nil, insertAfter: false, targetGroupID: gid)
+            default:
+                break
+            }
+        } else if bestTarget == nil, let last = sortedSlots.last, pointerY > last.frame.maxY {
+            switch last.kind {
+            case .item(let tid, let gid) where tid != itemID:
+                bestTarget = DropTargetState(targetID: tid, insertAfter: true, targetGroupID: gid)
+            case .groupHeader(let gid):
+                bestTarget = DropTargetState(targetID: nil, insertAfter: false, targetGroupID: gid)
+            default:
+                break
+            }
+        }
+
+        if dropTarget != bestTarget {
+            withAnimation(.easeOut(duration: 0.12)) {
+                dropTarget = bestTarget
+            }
+        }
+    }
+
+    private func handleRowDragEnded(itemID: UUID) {
+        let finalTarget = dropTarget
+        draggingItemID = nil
+        dragOffsetY = 0
+        dropTarget = nil
+
+        if let finalTarget {
+            store.moveItem(
+                sourceID: itemID,
+                relativeTo: finalTarget.targetID,
+                insertAfter: finalTarget.insertAfter,
+                targetGroupID: finalTarget.targetGroupID
+            )
+        }
+    }
+
+    /// Compact AI-Auto / Plan-B manual group selector pill shown in the composer only when custom groups exist.
+    private var composerGroupPickerPill: some View {
+        let resolvedSelection: ComposerGroupSelection = {
+            if case .group(let gid) = composerGroupSelection,
+               !store.settings.customGroups.contains(where: { $0.id == gid }) {
+                return .auto
+            }
+            return composerGroupSelection
+        }()
+
+        return Menu {
+            Button {
+                composerGroupSelection = .auto
+            } label: {
+                HStack {
+                    Text(store.settings.hasAPIKey ? "✨ AI 自动归类（推荐）" : "⚡ 智能匹配（Plan B）")
+                    if resolvedSelection == .auto {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            Divider()
+            ForEach(store.settings.customGroups) { g in
+                Button {
+                    composerGroupSelection = .group(g.id)
+                } label: {
+                    HStack {
+                        Text(g.name)
+                        if resolvedSelection == .group(g.id) {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+            Button {
+                composerGroupSelection = .other
+            } label: {
+                HStack {
+                    Text("其他")
+                    if resolvedSelection == .other {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                switch resolvedSelection {
+                case .auto:
+                    if store.settings.hasAPIKey {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(Color(red: 0.43, green: 0.24, blue: 0.78))
+                        Text("自动")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkSecondary)
+                    } else {
+                        Circle()
+                            .fill(ReceiptTheme.inkMuted.opacity(0.65))
+                            .frame(width: 6, height: 6)
+                        Text("自动")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkSecondary)
+                    }
+                case .group(let gid):
+                    if let g = store.settings.customGroups.first(where: { $0.id == gid }) {
+                        Circle()
+                            .fill(g.dotColor.dotColor)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(g.name)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.ink)
+                            .lineLimit(1)
+                    }
+                case .other:
+                    Circle()
+                        .fill(TodoColorTag.none.dotColor)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("其他")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(ReceiptTheme.inkSecondary)
+                }
+            }
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(Color.black.opacity(0.055))
+            .clipShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(store.settings.hasAPIKey
+              ? "默认由 AI 自动判断归入对应分组（点击可手动指定分组）"
+              : "未配置 AI Key 时启用本地智能归类，也可点击直接指定目标分组")
+    }
+
+    private func updateGroupDropTarget(for groupID: UUID, offsetY: CGFloat) {
+        guard let originFrame = groupSectionFrames[groupID] else { return }
+        let pointerY = originFrame.midY + offsetY
+        let groups = store.settings.customGroups
+        var targetIdx = groups.count
+
+        for (idx, g) in groups.enumerated() {
+            if let f = groupSectionFrames[g.id], pointerY < f.midY {
+                targetIdx = idx
+                break
+            }
+        }
+
+        if groupDropTargetIndex != targetIdx {
+            withAnimation(.easeOut(duration: 0.12)) {
+                groupDropTargetIndex = targetIdx
+            }
+        }
+    }
+
+    private func handleGroupDragEnded(groupID: UUID) {
+        let finalIndex = groupDropTargetIndex
+        let oldIndex = store.settings.customGroups.firstIndex(where: { $0.id == groupID })
+        draggingGroupID = nil
+        groupDragOffsetY = 0
+        groupDropTargetIndex = nil
+
+        if let finalIndex, let oldIndex {
+            let adjusted = finalIndex > oldIndex ? finalIndex - 1 : finalIndex
+            store.moveCustomGroup(sourceID: groupID, toIndex: adjusted)
+        }
+    }
+
     private func submitManualTask() {
         let trimmed = newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        store.addManualItem(title: trimmed)
+        switch composerGroupSelection {
+        case .auto:
+            store.addManualItem(title: trimmed, preferredGroupID: nil, useAutoGrouping: true)
+        case .group(let gid):
+            store.addManualItem(title: trimmed, preferredGroupID: gid, useAutoGrouping: false)
+        case .other:
+            store.addManualItem(title: trimmed, preferredGroupID: nil, useAutoGrouping: false)
+        }
         newTaskTitle = ""
     }
 }
@@ -1590,7 +2483,23 @@ private struct InvertedThermalReminderStrip: View {
     }
 }
 
-// MARK: - Breathable Todo Row (Swiss Receipt Dotted Leaders + Monospace Time)
+// MARK: - Drag Drop Insertion Indicator
+
+private struct DropInsertionLine: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            Circle()
+                .fill(ReceiptTheme.ink)
+                .frame(width: 6, height: 6)
+            Rectangle()
+                .fill(ReceiptTheme.ink)
+                .frame(height: 1.8)
+        }
+        .padding(.horizontal, 2)
+    }
+}
+
+// MARK: - Breathable Todo Row (Whole-Block Color, Subtasks, Hover Edit/Delete/Color, Smooth Drag)
 
 private struct TodoRowView: View {
     let item: TodoItem
@@ -1599,180 +2508,1003 @@ private struct TodoRowView: View {
     let emphasizeCarryOver: Bool
     let isViewingToday: Bool
     let isHighlighted: Bool
+    let isJustColored: Bool
+    let isJustDropped: Bool
+    let isDragging: Bool
+    let isAnyRowDragging: Bool
+    let isStaticPreview: Bool
+    let customGroups: [TodoGroup]
+    let pinnedRowActions: [RowHoverAction]
     let isEditing: Bool
     @Binding var editingDraft: String
+    let isAddingSubtask: Bool
+    @Binding var newSubtaskDraft: String
 
     let onToggle: () -> Void
     let onFocus: () -> Void
     let onBeginEdit: () -> Void
     let onCommitEdit: () -> Void
     let onCancelEdit: () -> Void
+    let onSetColor: (TodoColorTag) -> Void
+    let onAssignGroup: (UUID?) -> Void
+    let onTogglePinnedAction: (RowHoverAction) -> Void
+    let onCreateGroup: () -> Void
+    let onToggleSubtasksCollapsed: () -> Void
+    let onBeginAddSubtask: () -> Void
+    let onCommitAddSubtask: () -> Void
+    let onCancelAddSubtask: () -> Void
+    let onToggleSubtask: (UUID) -> Void
+    let onUpdateSubtask: (UUID, String) -> Void
+    let onDeleteSubtask: (UUID) -> Void
     let onClearTime: () -> Void
     let onBringToToday: () -> Void
     let onDelete: () -> Void
+    let onDragStart: () -> Void
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: () -> Void
 
     @State private var isHovering = false
+    @State private var isColorPopoverOpen = false
+    @State private var isMorePopoverOpen = false
+    @State private var colorSweepProgress: CGFloat = 1.0
+    @State private var dropBounceScale: CGFloat = 1.0
+    @State private var editingSubtaskID: UUID?
+    @State private var editingSubtaskDraft: String = ""
+    @State private var hoveringSubtaskID: UUID?
+
     @FocusState private var isEditFieldFocused: Bool
+    @FocusState private var isNewSubtaskFieldFocused: Bool
+    @FocusState private var isSubtaskEditFocused: Bool
+
+    private var hasSubtasks: Bool {
+        !item.subtasks.isEmpty
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Button(action: onToggle) {
-                Text(item.isDone ? "[×]" : "[ ]")
-                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(item.isDone ? ReceiptTheme.stampRed : ReceiptTheme.ink)
-            }
-            .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 0) {
+            // Main Parent Todo Row
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                // Subtle hover-only grip handle indicating drag-to-reorder
+                if !isEditing && !isStaticPreview {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(ReceiptTheme.inkMuted)
+                        .frame(width: 9)
+                        .opacity((isHovering || isDragging) ? 0.58 : 0.0)
+                        .animation(.easeOut(duration: 0.14), value: isHovering)
+                }
 
-            if isEditing {
-                HStack(spacing: 5) {
-                    TextField("修改待办内容或时间...", text: $editingDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5))
-                        .foregroundColor(ReceiptTheme.ink)
-                        .focused($isEditFieldFocused)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3.5)
-                        .background(Color.white)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(ReceiptTheme.ink.opacity(0.32), lineWidth: 0.9)
-                        )
-                        .cornerRadius(4)
-                        .onSubmit(onCommitEdit)
-                        .onExitCommand(perform: onCancelEdit)
-                        .onAppear {
-                            DispatchQueue.main.async {
-                                isEditFieldFocused = true
-                            }
-                        }
+                Button(action: onToggle) {
+                    Text(item.isDone ? "[×]" : "[ ]")
+                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(item.isDone ? ReceiptTheme.stampRed : ReceiptTheme.ink)
+                }
+                .buttonStyle(.plain)
 
-                    Button(action: onCommitEdit) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 20, height: 20)
-                            .background(ReceiptTheme.ink)
+                if isEditing {
+                    HStack(spacing: 5) {
+                        TextField("修改待办内容或时间...", text: $editingDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .foregroundColor(ReceiptTheme.ink)
+                            .focused($isEditFieldFocused)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3.5)
+                            .background(Color.white)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(ReceiptTheme.ink.opacity(0.32), lineWidth: 0.9)
+                            )
                             .cornerRadius(4)
-                    }
-                    .buttonStyle(.plain)
-                    .help("保存修改 (Enter)")
+                            .onSubmit(onCommitEdit)
+                            .onExitCommand(perform: onCancelEdit)
+                            .onAppear {
+                                DispatchQueue.main.async {
+                                    isEditFieldFocused = true
+                                }
+                            }
 
-                    Button(action: onCancelEdit) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(ReceiptTheme.inkMuted)
-                            .frame(width: 18, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("取消 (Esc)")
-                }
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title)
-                        .font(.system(size: 13.5, weight: item.isDone ? .regular : .medium))
-                        .foregroundColor(item.isDone ? ReceiptTheme.inkMuted : ReceiptTheme.ink)
-                        .strikethrough(item.isDone, color: ReceiptTheme.stampRed.opacity(0.88))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .layoutPriority(1)
+                        Button(action: onCommitEdit) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 20, height: 20)
+                                .background(ReceiptTheme.ink)
+                                .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                        .help("保存修改 (Enter)")
 
-                    if let timeLabel = item.displayTimeLabel {
-                        DottedLeaderLine()
-                            .layoutPriority(0)
-                        HStack(spacing: 3.5) {
-                            Text(timeLabel)
-                                .font(.system(size: 11.5, weight: (isDue && !item.isDone) ? .bold : .medium, design: .monospaced))
-                                .foregroundColor(
-                                    item.isDone
-                                        ? ReceiptTheme.inkMuted
-                                        : (isDue ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
-                                )
-                            if let overdue = overdueLabel, !item.isDone {
-                                Text(overdue)
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(ReceiptTheme.stampRed)
+                        Button(action: onCancelEdit) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(ReceiptTheme.inkMuted)
+                                .frame(width: 18, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help("取消 (Esc)")
+                    }
+                } else {
+                    ZStack(alignment: .trailing) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            // Draggable + Clickable Title & Time Area (Zero NSPanel Drag Conflict!)
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text(item.title)
+                                    .font(.system(size: 13, weight: item.isDone ? .regular : .medium))
+                                    .foregroundColor(item.isDone ? ReceiptTheme.inkMuted : ReceiptTheme.ink)
+                                    .strikethrough(item.isDone, color: ReceiptTheme.stampRed.opacity(0.88))
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .layoutPriority(1)
+
+                                if let timeLabel = item.displayTimeLabel {
+                                    DottedLeaderLine()
+                                        .layoutPriority(0)
+                                    HStack(spacing: 3) {
+                                        Text(timeLabel)
+                                            .font(.system(size: 11, weight: (isDue && !item.isDone) ? .bold : .medium, design: .monospaced))
+                                            .foregroundColor(
+                                                item.isDone
+                                                    ? ReceiptTheme.inkMuted
+                                                    : (isDue ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
+                                            )
+                                        if let overdue = overdueLabel, !item.isDone {
+                                            Text(overdue)
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                .foregroundColor(ReceiptTheme.stampRed)
+                                        }
+                                    }
+                                    .fixedSize()
+                                    .layoutPriority(2)
+                                } else if item.carryOverDays > 0 && !item.isDone {
+                                    Spacer(minLength: 4)
+                                    Text("+\(item.carryOverDays)D")
+                                        .font(.system(size: 9.5, weight: emphasizeCarryOver ? .bold : .semibold, design: .monospaced))
+                                        .foregroundColor(emphasizeCarryOver ? ReceiptTheme.accentWarm : ReceiptTheme.inkMuted)
+                                        .help("从前 \(item.carryOverDays) 天顺延过来的待办")
+                                } else {
+                                    Spacer(minLength: 4)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .overlay {
+                                if !isStaticPreview && isViewingToday {
+                                    RowDragMouseCaptureView(
+                                        onSingleClick: onToggle,
+                                        onDoubleClick: onBeginEdit,
+                                        onDragStart: onDragStart,
+                                        onDragChanged: onDragChanged,
+                                        onDragEnded: onDragEnded
+                                    )
+                                } else {
+                                    Color.clear
+                                        .contentShape(Rectangle())
+                                        .onTapGesture(count: 2) { onBeginEdit() }
+                                        .onTapGesture(count: 1) { onToggle() }
+                                }
+                            }
+
+                            // Compact subtask counter badge sits OUTSIDE drag overlay so 1-click collapse/expand always works!
+                            if hasSubtasks {
+                                Button(action: onToggleSubtasksCollapsed) {
+                                    HStack(spacing: 2) {
+                                        Text("\(item.completedSubtaskCount)/\(item.subtasks.count)")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                        Image(systemName: item.isSubtasksCollapsed ? "chevron.right" : "chevron.down")
+                                            .font(.system(size: 7.5, weight: .bold))
+                                    }
+                                    .foregroundColor(ReceiptTheme.inkSecondary)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.black.opacity(0.055))
+                                    .cornerRadius(4)
+                                }
+                                .buttonStyle(.plain)
+                                .fixedSize()
+                                .help(item.isSubtasksCollapsed ? "展开小待办" : "收起小待办")
                             }
                         }
-                        .fixedSize()
-                        .layoutPriority(2)
-                        .help("悬停点编辑可修改时间，或移除时间")
-                    } else if item.carryOverDays > 0 && !item.isDone {
-                        Spacer(minLength: 4)
-                        Text("+\(item.carryOverDays)D")
-                            .font(.system(size: 9.5, weight: emphasizeCarryOver ? .bold : .semibold, design: .monospaced))
-                            .foregroundColor(emphasizeCarryOver ? ReceiptTheme.accentWarm : ReceiptTheme.inkMuted)
-                            .help("从前 \(item.carryOverDays) 天顺延过来的待办")
-                    } else {
-                        Spacer(minLength: 4)
+
+                        // Hover Action Pill: [Optional Pinned Extensions] | Edit + Delete + More (···)
+                        if (isHovering || isColorPopoverOpen || isMorePopoverOpen) && !isAnyRowDragging && !isStaticPreview {
+                            rowHoverActionPill
+                                .transition(.opacity)
+                        }
                     }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    onBeginEdit()
-                }
-                .onTapGesture(count: 1) {
-                    onToggle()
                 }
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 7.5)
 
-            if isHovering && !isEditing {
-                HStack(spacing: 5) {
-                    if !isViewingToday && !item.isDone {
-                        Button(action: onBringToToday) {
-                            Image(systemName: "arrow.uturn.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(ReceiptTheme.inkSecondary)
+            // Nested Subtasks Rail ("大待办下面套小待办")
+            if (hasSubtasks && !item.isSubtasksCollapsed) || isAddingSubtask {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(item.subtasks) { sub in
+                        subtaskRow(sub)
+                    }
+
+                    if isAddingSubtask {
+                        HStack(spacing: 5) {
+                            Text("[ ]")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(ReceiptTheme.inkMuted.opacity(0.6))
+                            TextField("输入小待办，回车添加...", text: $newSubtaskDraft)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12))
+                                .foregroundColor(ReceiptTheme.ink)
+                                .focused($isNewSubtaskFieldFocused)
+                                .onSubmit(onCommitAddSubtask)
+                                .onExitCommand(perform: onCancelAddSubtask)
+                                .onAppear {
+                                    DispatchQueue.main.async {
+                                        isNewSubtaskFieldFocused = true
+                                    }
+                                }
+                            Button(action: onCommitAddSubtask) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 17, height: 17)
+                                    .background(ReceiptTheme.ink)
+                                    .cornerRadius(3.5)
+                            }
+                            .buttonStyle(.plain)
+                            Button(action: onCancelAddSubtask) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(ReceiptTheme.inkMuted)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        .help("顺延到今日小票")
+                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 4)
+                        .background(Color.white.opacity(0.85))
+                        .cornerRadius(4)
                     }
-                    if isViewingToday && !item.isDone {
-                        Button(action: onFocus) {
-                            Image(systemName: "scope")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(ReceiptTheme.inkSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("盯紧这项（进入单条黑条死磕模式）")
-                    }
-                    if item.displayTimeLabel != nil {
-                        Button(action: onClearTime) {
-                            Image(systemName: "clock.badge.xmark")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(ReceiptTheme.inkMuted)
-                        }
-                        .buttonStyle(.plain)
-                        .help("移除该条时间")
-                    }
-                    Button {
-                        NSApp.activate(ignoringOtherApps: true)
-                        onBeginEdit()
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(ReceiptTheme.inkMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help("编辑此项内容或时间")
-                    Button(action: onDelete) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 11))
-                            .foregroundColor(ReceiptTheme.inkMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help("删除此项")
+                }
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.14))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 2)
+                }
+                .padding(.leading, 22)
+                .padding(.trailing, 8)
+                .padding(.bottom, 7)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .background {
+            ZStack {
+                // Solid lifted paper under dragged row so it glides cleanly over others
+                if isDragging && item.colorTag == .none {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white)
+                }
+
+                // Whole-row highlighter color block (covers parent + nested subtasks!)
+                if item.colorTag != .none {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(item.colorTag.fillColor)
+                        .mask(
+                            GeometryReader { geo in
+                                Rectangle()
+                                    .frame(width: max(0, geo.size.width * colorSweepProgress))
+                            }
+                        )
+                }
+
+                // Subtle newly-added / hover highlight overlay
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(ReceiptTheme.highlightBg.opacity(item.colorTag == .none ? 1.0 : 0.45))
+                } else if isHovering && !isDragging {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.black.opacity(0.03))
                 }
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 8.5)
-        .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(isHighlighted ? ReceiptTheme.highlightBg : (isHovering ? Color.black.opacity(0.035) : Color.clear))
-        )
+        .scaleEffect(dropBounceScale)
         .onHover { hovering in
-            isHovering = hovering
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+        .onChange(of: isJustColored) { _, triggered in
+            if triggered {
+                colorSweepProgress = 0.0
+                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)) {
+                    colorSweepProgress = 1.0
+                }
+            }
+        }
+        .onChange(of: isJustDropped) { _, dropped in
+            if dropped {
+                dropBounceScale = 1.032
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.56)) {
+                    dropBounceScale = 1.0
+                }
+            }
+        }
+        .contextMenu {
+            rowContextMenuItems
+        }
+    }
+
+    // MARK: - Compact Frosted Hover Action Pill (Global Pinned Extensions | Fixed Edit + Delete + ··· Menu)
+
+    private var hasVisiblePinnedExtensions: Bool {
+        pinnedRowActions.contains(.focus)
+            || pinnedRowActions.contains(.color)
+            || (pinnedRowActions.contains(.subtask) && isViewingToday)
+    }
+
+    private var rowHoverActionPill: some View {
+        HStack(spacing: 3.5) {
+            // Globally-Pinned Extensions (toggled globally via the tiny ○/● circle in ··· menu!)
+            if pinnedRowActions.contains(.focus) {
+                Button(action: onFocus) {
+                    Image(systemName: "timer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(item.isDone ? ReceiptTheme.inkMuted : ReceiptTheme.ink)
+                        .frame(width: 19, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("专注倒计时（单条执行）")
+            }
+
+            if pinnedRowActions.contains(.color) {
+                Button {
+                    isColorPopoverOpen.toggle()
+                } label: {
+                    Circle()
+                        .fill(item.colorTag.dotColor)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(Color.black.opacity(0.18), lineWidth: 0.6))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("整块标色")
+                .popover(isPresented: $isColorPopoverOpen, arrowEdge: .top) {
+                    colorSwatchStripContent(closeAfterPick: { isColorPopoverOpen = false })
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                }
+            }
+
+            if pinnedRowActions.contains(.subtask) && isViewingToday {
+                Button(action: onBeginAddSubtask) {
+                    Image(systemName: "text.badge.plus")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(ReceiptTheme.inkSecondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("添加小待办")
+            }
+
+            if hasVisiblePinnedExtensions {
+                Rectangle()
+                    .fill(Color.black.opacity(0.10))
+                    .frame(width: 1, height: 11)
+                    .padding(.horizontal, 1)
+            }
+
+            // Always-Visible Core Actions: Edit + Delete + ···
+            Button(action: onBeginEdit) {
+                Image(systemName: "pencil")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(ReceiptTheme.inkSecondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("编辑此项内容或时间")
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(ReceiptTheme.inkSecondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("删除此项")
+
+            Button {
+                isMorePopoverOpen.toggle()
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(isMorePopoverOpen ? ReceiptTheme.ink : ReceiptTheme.inkSecondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("更多操作（点右侧小圆圈可全局外显）")
+            .popover(isPresented: $isMorePopoverOpen, arrowEdge: .bottom) {
+                rowMorePopoverContent
+            }
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill(
+                    item.colorTag == .none
+                        ? Color(red: 0.975, green: 0.975, blue: 0.972).opacity(0.95)
+                        : item.colorTag.fillColor.opacity(0.96)
+                )
+                .overlay(Capsule().stroke(Color.black.opacity(0.08), lineWidth: 0.6))
+                .shadow(color: Color.black.opacity(0.06), radius: 3, x: 0, y: 1)
+        )
+    }
+
+    private func colorSwatchStripContent(closeAfterPick: @escaping () -> Void) -> some View {
+        HStack(spacing: 7) {
+            Button {
+                onSetColor(.none)
+                closeAfterPick()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 15, height: 15)
+                        .overlay(Circle().stroke(Color.black.opacity(0.22), lineWidth: 0.9))
+                    Rectangle()
+                        .fill(ReceiptTheme.stampRed.opacity(0.75))
+                        .frame(width: 12, height: 1.2)
+                        .rotationEffect(.degrees(-45))
+                }
+            }
+            .buttonStyle(.plain)
+            .help("取消颜色")
+
+            ForEach(TodoColorTag.selectableColors) { tag in
+                Button {
+                    onSetColor(tag)
+                    closeAfterPick()
+                } label: {
+                    Circle()
+                        .fill(tag.dotColor)
+                        .frame(width: 15, height: 15)
+                        .overlay(
+                            Circle()
+                                .stroke(item.colorTag == tag ? ReceiptTheme.ink : Color.black.opacity(0.12), lineWidth: item.colorTag == tag ? 1.8 : 0.6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(tag.displayName)
+            }
+        }
+    }
+
+    /// Minimalist global outer-pin circle beside extensible menu rows (○ = inside menu, ● = shown globally on all rows).
+    private func pinCircleToggle(for action: RowHoverAction) -> some View {
+        let isPinned = pinnedRowActions.contains(action)
+        return Button {
+            onTogglePinnedAction(action)
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(isPinned ? ReceiptTheme.ink : Color.clear)
+                    .frame(width: 13.5, height: 13.5)
+                Circle()
+                    .stroke(isPinned ? ReceiptTheme.ink : Color.black.opacity(0.26), lineWidth: 1.25)
+                    .frame(width: 13.5, height: 13.5)
+                if isPinned {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            .frame(width: 24, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isPinned ? "已全局外显（点击取消外显）" : "点击全局外显到每条待办右侧")
+    }
+
+    /// Crisp, native-style clean white menu matching the original ··· layout,
+    /// simply adding a tiny global pin circle (○ / ●) beside extensible features.
+    private var rowMorePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            // 1. Add Subtask + global pin circle
+            if isViewingToday {
+                HStack(spacing: 4) {
+                    Button {
+                        isMorePopoverOpen = false
+                        onBeginAddSubtask()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.badge.plus")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundColor(ReceiptTheme.ink)
+                                .frame(width: 16)
+                            Text("添加小待办")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(ReceiptTheme.ink)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.vertical, 5)
+                        .padding(.leading, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    pinCircleToggle(for: .subtask)
+                }
+            }
+
+            // 2. Focus Countdown (ALWAYS visible — never hidden!) + global pin circle
+            HStack(spacing: 4) {
+                Button {
+                    isMorePopoverOpen = false
+                    onFocus()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "timer")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundColor(ReceiptTheme.ink)
+                            .frame(width: 16)
+                        Text("专注倒计时（单条执行）")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.leading, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                pinCircleToggle(for: .focus)
+            }
+
+            // 3. Whole-Row Color Tag + global pin circle
+            HStack(spacing: 4) {
+                Menu {
+                    ForEach(TodoColorTag.allCases) { tag in
+                        Button {
+                            onSetColor(tag)
+                            isMorePopoverOpen = false
+                        } label: {
+                            HStack {
+                                Text(tag.displayName)
+                                if item.colorTag == tag {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(item.colorTag.dotColor)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color.black.opacity(0.18), lineWidth: 0.6))
+                            .frame(width: 16)
+                        Text("整块标色")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkMuted)
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 2)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+
+                pinCircleToggle(for: .color)
+            }
+
+            // 4. Move to Group
+            if isViewingToday {
+                Menu {
+                    ForEach(customGroups) { g in
+                        Button {
+                            onAssignGroup(g.id)
+                            isMorePopoverOpen = false
+                        } label: {
+                            HStack {
+                                Text(g.name)
+                                if item.groupID == g.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    if !customGroups.isEmpty {
+                        Button {
+                            onAssignGroup(nil)
+                            isMorePopoverOpen = false
+                        } label: {
+                            HStack {
+                                Text("其他")
+                                if item.groupID == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        Divider()
+                    }
+                    Button("+ 新建自定义分组...") {
+                        isMorePopoverOpen = false
+                        onCreateGroup()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Color.clear.frame(width: 16, height: 1)
+                        Text("移动到分组")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(ReceiptTheme.inkMuted)
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 8)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+            }
+
+            if !isViewingToday && !item.isDone {
+                Button {
+                    isMorePopoverOpen = false
+                    onBringToToday()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.uturn.right")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                            .frame(width: 16)
+                        Text("顺延到今日小票")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                        Spacer()
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if item.displayTimeLabel != nil {
+                Button {
+                    isMorePopoverOpen = false
+                    onClearTime()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.badge.xmark")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                            .frame(width: 16)
+                        Text("移除该条时间")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(ReceiptTheme.ink)
+                        Spacer()
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+
+            // 5. Edit & Delete (kept clean like native menu)
+            Button {
+                isMorePopoverOpen = false
+                onBeginEdit()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(ReceiptTheme.ink)
+                        .frame(width: 16)
+                    Text("编辑内容或时间")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(ReceiptTheme.ink)
+                    Spacer()
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                isMorePopoverOpen = false
+                onDelete()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(ReceiptTheme.ink)
+                        .frame(width: 16)
+                    Text("删除此项")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(ReceiptTheme.ink)
+                    Spacer()
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .frame(width: 222)
+    }
+
+    @ViewBuilder
+    private var rowContextMenuItems: some View {
+        if isViewingToday {
+            Button {
+                onBeginAddSubtask()
+            } label: {
+                Label("添加小待办", systemImage: "text.badge.plus")
+            }
+        }
+
+        Button(action: onFocus) {
+            Label("专注倒计时（单条执行）", systemImage: "timer")
+        }
+
+        if !isViewingToday && !item.isDone {
+            Button(action: onBringToToday) {
+                Label("顺延到今日小票", systemImage: "arrow.uturn.right")
+            }
+        }
+
+        Menu("整块标色") {
+            ForEach(TodoColorTag.allCases) { tag in
+                Button {
+                    onSetColor(tag)
+                } label: {
+                    HStack {
+                        Text(tag.displayName)
+                        if item.colorTag == tag {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        }
+
+        if isViewingToday {
+            Menu("移动到分组") {
+                ForEach(customGroups) { g in
+                    Button {
+                        onAssignGroup(g.id)
+                    } label: {
+                        HStack {
+                            Text(g.name)
+                            if item.groupID == g.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                if !customGroups.isEmpty {
+                    Button {
+                        onAssignGroup(nil)
+                    } label: {
+                        HStack {
+                            Text("其他")
+                            if item.groupID == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Divider()
+                }
+                Button("+ 新建自定义分组...") {
+                    onCreateGroup()
+                }
+            }
+        }
+
+        if item.displayTimeLabel != nil {
+            Button(action: onClearTime) {
+                Label("移除该条时间", systemImage: "clock.badge.xmark")
+            }
+        }
+
+        Divider()
+
+        Button(action: onBeginEdit) {
+            Label("编辑内容或时间", systemImage: "pencil")
+        }
+
+        Button(role: .destructive, action: onDelete) {
+            Label("删除此项", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private func subtaskRow(_ sub: TodoSubtask) -> some View {
+        let isEditingSub = editingSubtaskID == sub.id
+        let isHoveringSub = hoveringSubtaskID == sub.id
+
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Button {
+                onToggleSubtask(sub.id)
+            } label: {
+                Text(sub.isDone ? "[×]" : "[ ]")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(sub.isDone ? ReceiptTheme.stampRed : ReceiptTheme.inkSecondary)
+            }
+            .buttonStyle(.plain)
+
+            if isEditingSub {
+                TextField("修改小待办...", text: $editingSubtaskDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(ReceiptTheme.ink)
+                    .focused($isSubtaskEditFocused)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.white)
+                    .cornerRadius(3.5)
+                    .onSubmit {
+                        onUpdateSubtask(sub.id, editingSubtaskDraft)
+                        editingSubtaskID = nil
+                    }
+                    .onExitCommand {
+                        editingSubtaskID = nil
+                    }
+                    .onAppear {
+                        DispatchQueue.main.async {
+                            isSubtaskEditFocused = true
+                        }
+                    }
+            } else {
+                Text(sub.title)
+                    .font(.system(size: 12, weight: sub.isDone ? .regular : .regular))
+                    .foregroundColor(sub.isDone ? ReceiptTheme.inkMuted : ReceiptTheme.inkSecondary)
+                    .strikethrough(sub.isDone, color: ReceiptTheme.stampRed.opacity(0.75))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        NSApp.activate(ignoringOtherApps: true)
+                        editingSubtaskID = sub.id
+                        editingSubtaskDraft = sub.title
+                    }
+                    .onTapGesture(count: 1) {
+                        onToggleSubtask(sub.id)
+                    }
+
+                if isHoveringSub && !isStaticPreview {
+                    HStack(spacing: 4) {
+                        Button {
+                            NSApp.activate(ignoringOtherApps: true)
+                            editingSubtaskID = sub.id
+                            editingSubtaskDraft = sub.title
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(ReceiptTheme.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            onDeleteSubtask(sub.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(ReceiptTheme.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 3)
+        .background(isHoveringSub ? Color.black.opacity(0.03) : Color.clear)
+        .cornerRadius(4)
+        .onHover { hovering in
+            hoveringSubtaskID = hovering ? sub.id : (hoveringSubtaskID == sub.id ? nil : hoveringSubtaskID)
+        }
+    }
+}
+
+// MARK: - AppKit Row Drag & Click Capture (Zero Window-Drag Conflict!)
+
+private struct RowDragMouseCaptureView: NSViewRepresentable {
+    let onSingleClick: () -> Void
+    let onDoubleClick: () -> Void
+    let onDragStart: () -> Void
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: () -> Void
+
+    func makeNSView(context: Context) -> RowDragNSView {
+        let view = RowDragNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: RowDragNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: RowDragNSView) {
+        view.onSingleClick = onSingleClick
+        view.onDoubleClick = onDoubleClick
+        view.onDragStart = onDragStart
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+    }
+}
+
+private final class RowDragNSView: NSView {
+    var onSingleClick: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+    var onDragStart: (() -> Void)?
+    var onDragChanged: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    private var mouseDownScreenPoint: NSPoint = .zero
+    private var didStartDragging: Bool = false
+    private var clickCountOnDown: Int = 1
+
+    /// Prevents NSPanel.isMovableByWindowBackground from dragging the floating receipt window!
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownScreenPoint = NSEvent.mouseLocation
+        didStartDragging = false
+        clickCountOnDown = event.clickCount
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let current = NSEvent.mouseLocation
+        // macOS screen Y increases upward; SwiftUI offset Y increases downward
+        let dy = mouseDownScreenPoint.y - current.y
+        let dx = current.x - mouseDownScreenPoint.x
+
+        if !didStartDragging {
+            guard hypot(dx, dy) >= 5.0 else { return }
+            didStartDragging = true
+            NSCursor.closedHand.push()
+            onDragStart?()
+        }
+        onDragChanged?(dy)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if didStartDragging {
+            didStartDragging = false
+            NSCursor.pop()
+            onDragEnded?()
+        } else {
+            if clickCountOnDown >= 2 {
+                onDoubleClick?()
+            } else {
+                onSingleClick?()
+            }
         }
     }
 }

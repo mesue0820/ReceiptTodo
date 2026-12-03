@@ -1,4 +1,104 @@
+import AppKit
 import SwiftUI
+
+/// Native AppKit click-or-drag surface for the metallic bezel and collapsed paper stub:
+/// - `acceptsFirstMouse = true` guarantees **1-click instant response** even when another app is active!
+/// - `mouseDownCanMoveWindow = false` prevents macOS from swallowing light clicks as window-drag checks.
+/// - Moving < 5pt triggers `onTap` immediately on mouseUp; dragging >= 5pt hands off smoothly to `window.performDrag`.
+struct FirstMouseTapOrDragView: NSViewRepresentable {
+    var allowsWindowDrag: Bool = true
+    let onTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(allowsWindowDrag: allowsWindowDrag, onTap: onTap)
+    }
+
+    func makeNSView(context: Context) -> CaptureNSView {
+        let view = CaptureNSView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: CaptureNSView, context: Context) {
+        context.coordinator.allowsWindowDrag = allowsWindowDrag
+        context.coordinator.onTap = onTap
+        nsView.coordinator = context.coordinator
+    }
+
+    final class Coordinator {
+        var allowsWindowDrag: Bool
+        var onTap: () -> Void
+
+        init(allowsWindowDrag: Bool, onTap: @escaping () -> Void) {
+            self.allowsWindowDrag = allowsWindowDrag
+            self.onTap = onTap
+        }
+    }
+
+    final class CaptureNSView: NSView {
+        weak var coordinator: Coordinator?
+        private var downEvent: NSEvent?
+        private var downScreenPoint: NSPoint = .zero
+        private var didStartWindowDrag = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            downEvent = event
+            downScreenPoint = NSEvent.mouseLocation
+            didStartWindowDrag = false
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard !didStartWindowDrag,
+                  let coord = coordinator,
+                  coord.allowsWindowDrag,
+                  let initialEvent = downEvent else { return }
+            let cur = NSEvent.mouseLocation
+            let dist = hypot(cur.x - downScreenPoint.x, cur.y - downScreenPoint.y)
+            if dist >= 5.0 {
+                didStartWindowDrag = true
+                window?.performDrag(with: initialEvent)
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            defer {
+                downEvent = nil
+                didStartWindowDrag = false
+            }
+            guard !didStartWindowDrag else { return }
+            let cur = NSEvent.mouseLocation
+            let dist = hypot(cur.x - downScreenPoint.x, cur.y - downScreenPoint.y)
+            if dist < 6.0 {
+                coordinator?.onTap()
+            }
+        }
+    }
+}
+
+/// Pure window-drag capture surface for the `DAILY RECEIPT` top header banner
+/// (allows dragging the floating widget by its header without enabling full-paper background dragging).
+struct WindowDragOnlyView: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragOnlyNSView {
+        DragOnlyNSView()
+    }
+
+    func updateNSView(_ nsView: DragOnlyNSView, context: Context) {}
+
+    final class DragOnlyNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+}
 
 enum PrinterSlotMetrics {
     static let bezelHeight: CGFloat = 42
@@ -18,6 +118,8 @@ enum PrinterSlotMetrics {
 struct PrinterSlotBackLayer: View {
     let bezelWidth: CGFloat
     let slotWidth: CGFloat
+    var isStaticPreview: Bool = false
+    var onTapBezel: (() -> Void)? = nil
 
     var body: some View {
         ZStack {
@@ -126,6 +228,10 @@ struct PrinterSlotBackLayer: View {
                             .mask(Capsule())
                     )
             }
+            if !isStaticPreview, let onTapBezel {
+                FirstMouseTapOrDragView(allowsWindowDrag: true, onTap: onTapBezel)
+                    .frame(width: bezelWidth, height: PrinterSlotMetrics.bezelHeight)
+            }
         }
         .frame(width: bezelWidth, height: PrinterSlotMetrics.bezelHeight)
     }
@@ -149,6 +255,7 @@ struct PrinterSlotUpperOverlay: View {
     let isHoveringBezel: Bool
     var isClosedForDay: Bool = false
     var isFocusing: Bool = false
+    var isStaticPreview: Bool = false
     var lampStyle: BezelLampStyle = .calmGreen
     var statusLabel: String? = nil
 
@@ -202,13 +309,10 @@ struct PrinterSlotUpperOverlay: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Rectangle()
-                .fill(Color.clear)
-                .frame(width: bezelWidth, height: PrinterSlotMetrics.slotCenterY)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onToggleExpand()
-                }
+            if !isStaticPreview {
+                FirstMouseTapOrDragView(allowsWindowDrag: true, onTap: onToggleExpand)
+                    .frame(width: bezelWidth, height: PrinterSlotMetrics.slotCenterY)
+            }
 
             HStack(spacing: 5.5) {
                 Circle()
@@ -216,6 +320,7 @@ struct PrinterSlotUpperOverlay: View {
                     .frame(width: 4.8, height: 4.8)
                     .shadow(color: ledColor.opacity(0.9), radius: isLedPulsing ? 3.5 : 1.0)
                     .opacity(isLedPulsing ? (ledBlink ? 1.0 : 0.30) : 0.88)
+                    .allowsHitTesting(false)
                     .onAppear {
                         if isLedPulsing {
                             withAnimation(.easeInOut(duration: pulseDuration).repeatForever(autoreverses: true)) {
@@ -239,43 +344,31 @@ struct PrinterSlotUpperOverlay: View {
                         .tracking(0.55)
                         .foregroundColor(status.color)
                         .lineLimit(1)
+                        .allowsHitTesting(false)
+                } else {
+                    // Subtle laser-engraved maker mark on the brushed-silver bezel (zero visual noise)
+                    MakerMiniMark(color: Color(white: 0.22), size: 11.5, isLineStyle: false)
+                        .opacity(isHoveringBezel ? 0.66 : 0.38)
+                        .animation(.easeOut(duration: 0.16), value: isHoveringBezel)
+                        .allowsHitTesting(false)
                 }
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 5) {
-                    Button(action: onToggleVoice) {
-                        Image(systemName: isRecording ? "stop.circle.fill" : "mic.fill")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(isRecording ? ReceiptTheme.stampRed : Color(white: 0.24))
-                            .frame(width: 16, height: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .help(isRecording ? "停止语音并打印" : "语音输入今日待办")
-
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(Color(white: 0.28))
-                            .frame(width: 15, height: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .help("设置 API Key 与偏好")
-
-                    Button(action: onToggleExpand) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 8.5, weight: .black))
-                            .foregroundColor(Color(white: 0.24))
-                            .frame(width: 15, height: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .help(isExpanded ? "卷回收起小票" : "吐出展开小票")
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Color(white: 0.26))
+                        .frame(width: 22, height: 18)
+                        .contentShape(Rectangle())
                 }
-                .opacity((isHoveringBezel || isRecording || isPrinting) ? 0.95 : 0.42)
+                .buttonStyle(.plain)
+                .help("打开设置")
+                .opacity((isHoveringBezel || isRecording || isPrinting) ? 0.92 : 0.45)
                 .animation(.easeOut(duration: 0.16), value: isHoveringBezel)
             }
             .padding(.horizontal, 10)
-            .padding(.top, 3)
+            .padding(.top, 2)
         }
         .frame(width: bezelWidth, height: PrinterSlotMetrics.slotCenterY, alignment: .top)
     }
